@@ -62,14 +62,22 @@ The reveal belongs to the next turn, after the user has committed to an answer.
    `[Inferred from design]` / `[按设计反推]` tag inside a compact **Sources &
    Notes (出处核对)** block at the bottom of the turn (right before the next
    fork, or at the end of the debrief on the final turn).
-2. **Compare**: set the user's reasoning beside the paper's move.
-   - Where the user's instinct matches the paper or improves on it, say so
-     and name the instinct precisely.
-   - Where the user missed a confound, cost, or constraint, explain it calmly
-     and concretely: what would have gone wrong, and where the paper shows it.
-   - Where the user's choice is defensible and different, say what each path
-     buys. The paper's choice is one answer, and its limitations section often
-     supports the user.
+2. **Compare (objective, peer-to-peer — never judge the user)**: set the two
+   design paths side by side, treating the paper's move as *one* defensible
+   solution rather than an exam answer key. Never frame feedback as "right vs.
+   wrong" or "what you missed." Instead, analyze the tradeoffs objectively:
+   - **Shared ground**: where both paths rely on the same research instinct or
+     premise, grounded in the paper's evidence.
+   - **What the user's path buys — and what it leaves exposed**: state calmly
+     what the user's chosen approach optimizes for, and which constraints,
+     confounds, or costs that approach would have to handle (pointing to where
+     the paper's data or setting illustrates that risk). Frame it around the
+     *approach* ("an end-to-end path gains X, while leaving Y exposed"), not as a
+     personal fault of the user.
+   - **What the paper's path buys — and what it costs**: name what the paper's
+     own choice gave up (often visible in its limitations section), showing why
+     a researcher might reasonably prefer the user's direction under different
+     priorities.
 3. **Next fork**, in the same four-part format. Then stop and wait again.
 
 Keep a private note of each reply: the choice, the reasoning, and what it
@@ -91,15 +99,16 @@ caught or missed. The debrief draws on these notes.
 After the reveal and comparison for the final fork, deliver a debrief built
 from the user's actual replies:
 
-- **(a) Strongest instinct.** The best piece of reasoning the user showed,
-  quoted or paraphrased from a specific fork, and why it is a researcher's
-  instinct.
-- **(b) Recurring blind spot.** The kind of consideration the user skipped
-  more than once (for example, measurement validity, cost of supervision,
-  carryover), with the forks where it showed, and a question to ask of their
-  own designs. When no pattern recurs or the user's choices were defensible,
-  report: "No recurring blind spot observed; one consideration to test next time
-  is..." instead of forcing criticism.
+- **(a) Strongest instinct.** The sharpest research instinct reflected across
+  the user's choices, quoted or paraphrased from a specific turn, and what it
+  buys in study design.
+- **(b) Under-weighted tradeoff (容易忽略的权衡维度).** A dimension that the
+  user's chosen paths repeatedly traded off (for example, auditability,
+  measurement validity, supervision cost, or carryover), citing the turns where
+  that tradeoff showed up, plus one objective question to test in their next
+  design. Avoid judgmental framing; when no pattern recurs, report: "No
+  recurring tradeoff bias observed; one dimension worth stress-testing next
+  time is..." instead of forcing critique.
 - **(c) Three transferable takeaways.** Habits from this paper the user can
   apply to their next study, each with its anchor.
 

@@ -51,12 +51,13 @@ pins each move to a section, table, or figure so you can check it.
 It closes with a Transferable Research-Taste Checklist: habits from this paper
 that apply to your own next study.
 
-**Mode 2: Decision-Fork Sparring (interactive).** The agent stops at a real
-decision point in the paper, gives you the constraints the authors had, and
+**Mode 2: Decision-Fork Sparring (interactive).** The agent stops at a key
+design decision in the paper, gives you the constraints the authors had, and
 asks what you would do. It waits. After you answer, it shows what the paper
-did, with the citation, and compares your reasoning with the authors': what
-you caught, which confound you missed. Three or four forks per paper, then a
-debrief on your strongest instinct and your recurring blind spot.
+did, with the citation, and compares both design paths objectively: where they
+align, what your path gains or leaves exposed, and what the paper's own choice
+traded off. Three or four choices per paper, then a debrief on your strongest
+instinct and any tradeoff dimension you tend to under-weight.
 
 Mode 2 trains judgment directly: you commit to a design choice before you see
 the paper's.
