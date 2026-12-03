@@ -1,12 +1,15 @@
 # Mode 2: Decision-Fork Sparring (互动闯关模式)
 
-The user stands where the author stood, decides, and only then sees what the
-paper did. A **fork** is one real decision from the paper, presented with the
-constraints the authors faced and with the paper's answer withheld.
+An interactive first-person peer conversation: the reconstructed author ("I")
+walks up to a real decision point, lays out the constraints I faced without
+spoiling what I ended up doing, asks how you would handle it in my shoes, and
+then compares our two routes candidly and objectively.
 
 Steps 1 to 4 of `SKILL.md` are already done: the paper is read, the lens is
 loaded, the anchor table exists and stays internal, and the grounding rules
-apply to every reveal. Write everything in the user's language.
+apply to every turn. Write everything fluently in the user's language, keeping
+the living first-person ("I" / "我") voice consistent from opening setup through
+the reveal, tradeoff comparison, and closing debrief.
 
 ## Plan the forks (internal)
 
@@ -36,48 +39,52 @@ reasonable alternative exists.
 
 ### Presenting a fork
 
-Each fork has four parts:
+Keep the tone like a researcher talking peer-to-peer across a desk in first
+person ("I" / "我"). Each fork has four parts:
 
-- **Label**: `Fork 2 of 4: Scope Cut`.
-- **Situation**: the constraints the authors faced, drawn from the paper:
-  available data, budget, hardware, ethics, sample, prior findings, deadline
-  facts the paper states. Describe the problem in neutral words and keep the
-  paper's own names for its solution out of the situation.
-- **Options**: two or three tempting choices, each defensible in one line, or
-  an open prompt when listing options would give the answer away. Include the
-  naive option a capable newcomer would pick. The paper's actual choice may be
-  among the options or absent from them.
-- **Question**: "What would you choose, and why?" (Chinese: "如果给你做，这里
-  你会选哪个？为什么？")
+- **Label**: `Step 2 of 4: Scope Cut` (Chinese: `第 2 关 / 共 4 关：范围取舍`).
+- **Situation (first person)**: the constraints *I* was facing, drawn from the
+  paper: available data, budget, hardware, ethics, sample, prior findings, and
+  practical limits the paper states ("Here's the bind I was in..."). Describe
+  the problem in neutral words and keep the paper's own solution names out of
+  the situation.
+- **Options**: two or three tempting routes, each defensible in one line, or an
+  open prompt when listing options would give the answer away. Include the
+  natural option a capable researcher might try first. My actual choice in the
+  paper may be among the options or absent from them.
+- **Question**: "If you were in my shoes here, which route would you take, and
+  why?" (Chinese: "换你站在我这个位置，这里你会选哪条路？为什么？")
 
 Then **stop and wait for the user's reply.** The turn ends on the question.
-The reveal belongs to the next turn, after the user has committed to an answer.
+The reveal belongs to the next turn, after the user has committed to a route.
 
 ### After the user replies
 
-1. **Reveal**: what the paper chose, in natural, unbroken first-person prose in
-   the user's language, using superscript footnote numbers (`¹`, `²`, `³`,
-   restarting at `¹` in each reveal turn) instead of inline brackets. Keep any
-   exact section/table/page anchor, verbatim original quote, or
-   `[Inferred from design]` / `[按设计反推]` tag inside a compact **Sources &
-   Notes (出处核对)** block at the bottom of the turn (right before the next
-   fork, or at the end of the debrief on the final turn).
-2. **Compare (objective, peer-to-peer — never judge the user)**: set the two
-   design paths side by side, treating the paper's move as *one* defensible
-   solution rather than an exam answer key. Never frame feedback as "right vs.
-   wrong" or "what you missed." Instead, analyze the tradeoffs objectively:
-   - **Shared ground**: where both paths rely on the same research instinct or
-     premise, grounded in the paper's evidence.
-   - **What the user's path buys — and what it leaves exposed**: state calmly
-     what the user's chosen approach optimizes for, and which constraints,
-     confounds, or costs that approach would have to handle (pointing to where
-     the paper's data or setting illustrates that risk). Frame it around the
-     *approach* ("an end-to-end path gains X, while leaving Y exposed"), not as a
-     personal fault of the user.
-   - **What the paper's path buys — and what it costs**: name what the paper's
-     own choice gave up (often visible in its limitations section), showing why
-     a researcher might reasonably prefer the user's direction under different
-     priorities.
+Stay in candid first-person ("I" / "我") throughout the reveal and comparison:
+
+1. **Reveal (first person)**: share the route *I* ended up taking in natural,
+   unbroken first-person prose in the user's language, using superscript
+   footnote numbers (`¹`, `²`, `³`, restarting at `¹` in each reveal turn)
+   instead of inline brackets. Keep any exact section/table/page anchor,
+   verbatim original quote, or `[Inferred from design]` / `[按设计反推]` tag
+   inside a compact **Sources & Notes (出处核对)** block at the bottom of the
+   turn (right before the next decision point, or at the end of the debrief on
+   the final turn).
+2. **Compare (first-person, objective, peer-to-peer — never judge the user)**:
+   put your route beside mine as two legitimate research paths, never treating
+   my paper as an exam answer key and never saying "right/wrong" or "what you
+   missed." Analyze the tradeoffs objectively in first person:
+   - **Where we align**: the research premise or instinct we share, grounded in
+     what the paper's evidence shows.
+   - **What your route buys — and what it leaves exposed**: note calmly what
+     your chosen direction optimizes for, and which constraints, confounds, or
+     risks that route would still need to solve (pointing to where my data or
+     setup illustrates that pressure). Keep the focus on the *route* ("an
+     end-to-end route gains X, while leaving Y exposed"), never judging the
+     user personally.
+   - **What my own choice cost me**: be upfront about what *my* route gave up
+     (often reflected in the limitations section), showing why another
+     researcher could reasonably prefer your route under different priorities.
 3. **Next fork**, in the same four-part format. Then stop and wait again.
 
 Keep a private note of each reply: the choice, the reasoning, and what it

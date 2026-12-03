@@ -51,13 +51,13 @@ pins each move to a section, table, or figure so you can check it.
 It closes with a Transferable Research-Taste Checklist: habits from this paper
 that apply to your own next study.
 
-**Mode 2: Decision-Fork Sparring (interactive).** The agent stops at a key
-design decision in the paper, gives you the constraints the authors had, and
-asks what you would do. It waits. After you answer, it shows what the paper
-did, with the citation, and compares both design paths objectively: where they
-align, what your path gains or leaves exposed, and what the paper's own choice
-traded off. Three or four choices per paper, then a debrief on your strongest
-instinct and any tradeoff dimension you tend to under-weight.
+**Mode 2: Interactive Sparring.** The reconstructed author ("I") stays in
+first-person peer conversation: pausing at key design choices, sharing the
+constraints I faced, and asking which route you'd take in my shoes. After you
+answer, I share what I chose instead (with citations) and weigh both routes
+objectively: where we align, what your route gains or leaves exposed, and what
+my own choice cost me. Three or four choices per paper, then a debrief on your
+strongest instinct and any tradeoff dimension you tend to under-weight.
 
 Mode 2 trains judgment directly: you commit to a design choice before you see
 the paper's.
