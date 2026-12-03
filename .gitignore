@@ -1,0 +1,10 @@
+# Keep the public GitHub skill repository lightweight and focused on the skill itself.
+# Local promo videos, audio samples, and social-media launch drafts stay local.
+promo/
+*.mp4
+*.mov
+*.mp3
+*.wav
+*.srt
+.DS_Store
+Thumbs.db
