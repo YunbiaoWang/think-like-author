@@ -1,6 +1,15 @@
-# think-like-author
+<p align="center">
+  <img src="./assets/hero_en.png" alt="think-like-author — Read papers as decisions, not summaries" width="100%" />
+</p>
 
-[中文说明](./README_zh.md)
+<p align="center">
+  <a href="./README_zh.md"><img src="https://img.shields.io/badge/文档-中文说明-1D1D1F?style=flat-square" alt="中文说明" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-0071E3?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Works%20with-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Cursor-7C4DFF?style=flat-square" alt="Supported tools" />
+  <img src="https://img.shields.io/badge/Format-Pure%20Markdown%20Skill-515154?style=flat-square" alt="Pure Markdown Skill" />
+</p>
+
+# think-like-author
 
 **Most AI paper summaries feel productive and leave you empty-handed.**
 
@@ -26,7 +35,11 @@ pins each move to a section, table, or figure so you can check it.
 | Your role | Reader | Reader in Mode 1, decision-maker in Mode 2 |
 | What you keep | The conclusion | 3 to 5 design habits you can reuse |
 
-## Two modes
+## How it works & two modes
+
+<p align="center">
+  <img src="./assets/workflow_en.png" alt="think-like-author workflow: intake, discipline lens, Mode 1 walkthrough, Mode 2 sparring" width="100%" />
+</p>
 
 **Mode 1: First-Person Walkthrough (default).** One pass through four stages:
 
@@ -47,6 +60,10 @@ debrief on your strongest instinct and your recurring blind spot.
 
 Mode 2 trains judgment directly: you commit to a design choice before you see
 the paper's.
+
+<p align="center">
+  <img src="./assets/mode2_preview_en.png" alt="Mode 2 Decision-Fork Sparring real turn preview" width="100%" />
+</p>
 
 ## Paper types
 
@@ -176,6 +193,7 @@ summary, a Mode 1 excerpt, and one full Mode 2 turn. A sample from Mode 1:
 SKILL.md                     workflow: intake, lens, audit, grounding rules, four stages
 references/                  one lens per paper type, plus the Mode 2 protocol
 examples/                    worked example on an open-access paper
+assets/                      README overview visuals (English and Chinese)
 ```
 
 ## License

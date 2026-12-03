@@ -1,6 +1,15 @@
-# think-like-author
+<p align="center">
+  <img src="./assets/hero_zh.png" alt="think-like-author — 把论文读成作者的决策链" width="100%" />
+</p>
 
-[English](./README.md)
+<p align="center">
+  <a href="./README.md"><img src="https://img.shields.io/badge/Docs-English-1D1D1F?style=flat-square" alt="English Docs" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/协议-MIT%20开源免费-0071E3?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/适配-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Cursor-7C4DFF?style=flat-square" alt="Supported tools" />
+  <img src="https://img.shields.io/badge/形态-纯%20Markdown%20Skill-515154?style=flat-square" alt="Pure Markdown Skill" />
+</p>
+
+# think-like-author
 
 **现在的 AI 文献总结，看了像是没看。**
 
@@ -20,7 +29,11 @@
 | 你的角色 | 读者 | 模式一是读者，模式二是做决定的人 |
 | 读完留下什么 | 一个结论 | 3 到 5 条能用到自己研究里的设计习惯 |
 
-## 两种模式
+## 工作流程与两种模式
+
+<p align="center">
+  <img src="./assets/workflow_zh.png" alt="think-like-author 工作流程：全文读入、学科视角、模式一与模式二" width="100%" />
+</p>
 
 **模式一：沉浸复盘（默认）。** 一次走完四个阶段：
 
@@ -34,6 +47,10 @@
 **模式二：互动闯关。** AI 停在论文里一个真实的决策点，把作者当时面对的约束交给你，问你会怎么选，然后等你回答。你答完，它才给出论文的实际做法和出处，再把你的思路和作者的放在一起比：你看准了什么，漏掉了哪个混淆因素。一篇论文三到四个岔路口，结束时给一份复盘，指出你最强的直觉和反复出现的盲区。
 
 模式二直接练判断力：你得先押上自己的选择，才能看到论文的。
+
+<p align="center">
+  <img src="./assets/mode2_preview_zh.png" alt="模式二互动闯关实测回合预览" width="100%" />
+</p>
 
 ## 支持的论文类型
 
@@ -137,6 +154,7 @@ git clone https://github.com/YunbiaoWang/think-like-author .agents/skills/think-
 SKILL.md                     主流程：读入、选视角、审计、取证规则、四阶段
 references/                  每类论文一套视角，外加模式二的回合规则
 examples/                    基于开放获取论文的完整示例
+assets/                      README 中英文可视化图示
 ```
 
 ## 许可
