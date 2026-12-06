@@ -28,7 +28,7 @@ decide that the old one hid.
   vocabulary?
 - Why now: which recent development made the old organization fail?
 
-## Stage 2 questions: carving the scope
+## Stage 2 questions: carving the scope & blueprint
 
 - What is inside the definition and what is deliberately outside? Which
   neighboring concept does the paper spend the most effort separating itself
@@ -37,6 +37,9 @@ decide that the old one hid.
   exclusion make the paper unable to support?
 - Is the paper descriptive (how the field is), normative (how it should be),
   or both? Where does it switch?
+- **Blueprint check:** sketch the proposed axes, cells, or review funnel in
+  plain language with one concrete example case before Stage 3 debates
+  orthogonality or coding choices.
 
 ## Stage 3 questions: the hard tradeoffs
 
@@ -54,7 +57,7 @@ term and state what the new one includes or excludes that the old one did not.
 **Completeness vs. usability.** More dimensions cover more cases and fewer
 people can hold the framework in mind. Note how many dimensions the paper
 settled on and any candidate dimension it explicitly folded in or set aside
-(label unstated comparisons `[Analyst counterfactual]`).
+(mark unstated comparisons `[Analyst perspective]`).
 
 **Corpus boundaries.** A transparent review reports its search so that another
 team could repeat it. Check whether the stated boundary matches the breadth of
@@ -69,22 +72,25 @@ which rest on argument alone.
 and a result that would count against the framework. Sort the paper's agenda
 into items a study could falsify and items that only name a topic.
 
-## Stage 4 questions: verdict, near-misses, next seeds
+## Stage 4 questions: verdict, blind spots, next seeds
 
 - Which cases does the framework classify awkwardly, and does the paper admit
   them?
 - Which cells are empty because nothing exists there yet, and which because
   the combination is incoherent?
 - What would have to be observed for the field to abandon this framework?
+- **Unstated cracks (outsider check):** where does a supposedly independent axis
+  collapse onto an existing one, or where do normative claims outrun the search
+  corpus?
 - Which agenda item is closest to a study someone could run next year?
 
-## Marking inferences
+## Footnote precision (this lens)
 
-Conceptual papers state their reasoning in prose, so most rationale can be
-anchored directly in the end footnotes via superscript numbers. Mark as
-`[Inferred from design]` in **Sources & Notes** any reason reconstructed from
-structure alone, such as why a dimension has three levels and not five. Counts
-of included studies and category frequencies are copied from the paper exactly.
+Mark structural inferences (such as why a taxonomy stops at three levels rather
+than five) as `[Inferred from design]` in footnotes. Keep narrative prose focused
+on the conceptual cuts and concrete examples, and place exact search strings,
+database counts, screening funnels, and category frequencies in the turn's
+footnotes.
 
 ## Habit patterns for the checklist
 

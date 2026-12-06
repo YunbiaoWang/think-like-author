@@ -27,15 +27,17 @@ change. Read each choice by asking which rival explanation it removes.
 - Which condition did earlier designs leave out, so that their effect could
   belong to two different causes?
 
-## Stage 2 questions: carving the scope
+## Stage 2 questions: carving the scope & blueprint
 
 - Which variables were left out of the manipulation and held constant, and
   what generality did that cost?
 - Are the hypotheses directional and falsifiable? What result would have
   counted against them?
 - Which population, task, or scenario was chosen, and does the paper note an
-  easier one it passed over? (If comparing against an unstated option, label it
-  `[Analyst counterfactual]`.)
+  easier one it passed over? (Mark unstated comparisons `[Analyst perspective]`.)
+- **Blueprint check:** what did a participant literally sit down, see, and do from
+  start to finish, and what plain analogy explains each physiological,
+  behavioral, or cognitive-model measure before Stage 3 invokes it?
 
 ## Stage 3 questions: the hard tradeoffs
 
@@ -65,7 +67,7 @@ item, a single trial vs. repeated trials. Ask what each would have missed.
 ecological validity against control and safety. Identify which threat the
 paper's setting leaves open.
 
-## Stage 4 questions: verdict, near-misses, next seeds
+## Stage 4 questions: verdict, blind spots, next seeds
 
 - Was the primary outcome null, mixed, or in the unexpected direction? Which
   secondary, physiological, or qualitative data did the paper use to interpret
@@ -74,17 +76,18 @@ paper's setting leaves open.
   holds)? What does the paper conclude from the split?
 - Which limitation would change the conclusion if it turned out to matter:
   sample, setting, novelty, or duration?
+- **Unstated cracks (outsider check):** what confounds were bundled into one
+  condition (modality + timing + interactivity), which manipulation check is
+  missing, or where is a subgroup underpowered without being flagged?
 - What experiment does the discussion effectively specify as the next one?
 
-## Marking inferences
+## Footnote precision (this lens)
 
-Papers in this type rarely state why they rejected an alternative design. A
-reason reconstructed from the design is legitimate when the design fact is
-anchored in the end footnotes: write the sentence cleanly in first person with
-a superscript number (e.g., "I ran this between subjects so seeing both
-versions would not tip off the manipulation¹"), and resolve it in **Sources &
-Notes** as `¹ Sec. 3.1, between-subject allocation [Inferred from design]`.
-Effect sizes, p-values, and sample counts are copied from the paper exactly.
+Empirical papers often leave design rationale implicit; pair inferred reasons
+with their anchored design fact (`[Inferred from design]` in footnotes). Keep
+narrative prose focused on intuitive magnitudes and directions, and place exact
+effect sizes, `p`-values, confidence intervals, sample splits, and exclusion
+counts in the turn's footnotes.
 
 ## Habit patterns for the checklist
 

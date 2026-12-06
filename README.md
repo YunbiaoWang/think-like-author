@@ -28,11 +28,12 @@ pins each move to a section, table, or figure so you can check it.
 | | Standard AI summary | `think-like-author` |
 |---|---|---|
 | Unit of output | Findings | Decisions |
-| Typical sentence | "The authors propose X, which outperforms baselines." | "I chose X over the obvious Y because Z `[Sec. 3.4]`, and it cost me W." |
-| Rejected alternatives | Absent | Paper-stated alternatives, plus clearly labeled counterfactuals where useful |
-| Weak spots | One line of "limitations" | Where the evidence stopped the claim, and what the next paper should do |
-| Sourcing | Unmarked paraphrase | Section, table, figure, and page anchors; inferred reasons are labeled |
-| Your role | Reader | Reader in Mode 1, decision-maker in Mode 2 |
+| Typical sentence | "The authors propose X, which outperforms baselines." | "I chose X over the obvious Y because Z¹, and it cost me W." |
+| Prior reading needed | Assumes you know the jargon or leaves you with stat soup | Self-contained plain-language blueprint first; exact stats stay in compact footnotes |
+| Rejected alternatives | Absent | Paper-stated alternatives, plus clearly labeled `[Analyst perspective]` counterfactuals |
+| Weak spots | One line of "limitations" | Where the evidence stopped the claim, unstated design cracks from method/figures, and next seeds |
+| Sourcing | Unmarked paraphrase | Text + key figure/table anchors in 3–6 grouped footnotes per turn; inferred reasons labeled |
+| Your role | Passive reader | Conversational listener (step-by-step) in Mode 1, decision-maker in Mode 2 |
 | What you keep | The conclusion | 3 to 5 design habits you can reuse |
 
 ## How it works & two modes
@@ -41,15 +42,14 @@ pins each move to a section, table, or figure so you can check it.
   <img src="./assets/workflow_en.png" alt="think-like-author workflow: intake, discipline lens, Mode 1 walkthrough, Mode 2 sparring" width="100%" />
 </p>
 
-**Mode 1: First-Person Walkthrough (default).** One pass through four stages:
+**Mode 1: Step-by-Step Walkthrough (default).** Walks you through four bite-sized
+steps — one turn per step so you can pause, ask about any concept, or connect
+ideas to your own work (or say "full walkthrough" / "一次讲完" for a single pass):
 
 1. **The Itch.** The crack or contradiction in prior work that started the paper.
-2. **Carving the Scope.** How a hunch became sharp questions, and what was cut.
-3. **The Hard Design Tradeoffs.** Why choice X beat the obvious alternative Y.
-4. **The Verdict, Near-Misses and Next Seeds.** Where the data pushed back, and what is left for the next paper.
-
-It closes with a Transferable Research-Taste Checklist: habits from this paper
-that apply to your own next study.
+2. **Carving the Scope & The Blueprint.** How a hunch became sharp questions, what was cut, and a plain-language walkthrough of what the study or system actually looks like (introducing every key tool or model intuitively before later tradeoffs use it).
+3. **The Hard Design Tradeoffs.** Why choice X beat the obvious alternative Y, and what that choice cost.
+4. **Verdict, Blind Spots & Takeaways.** Where the data pushed back, what the paper concedes, a brief `[Analyst perspective]` outsider check on unstated design cracks, and a Transferable Research-Taste Checklist of 3 to 5 reusable habits.
 
 **Mode 2: Interactive Sparring.** The reconstructed author ("I") stays in
 first-person peer conversation: pausing at key design choices, sharing the
@@ -80,19 +80,26 @@ lens only when a full section of a hybrid paper depends on it):
 ## Grounded reconstruction, not fan fiction
 
 A first-person voice makes it easy to invent things. The skill works under
-five rules:
+six rules:
 
 - The output opens with a one-line note: "I" is a reconstruction of the
   paper's research logic from its text, not the authors' own words.
-- The agent audits the paper for anchors before it writes any first-person
-  prose, then writes fluently in the user's language without breaking the
-  narrative with inline citation brackets or raw foreign-language quotes.
-- Every major choice, exact figure, and key verbatim phrase carries a clean
-  superscript number (`¹`, `²`, `³`), resolved in a **Sources & Notes** block
-  at the end (with exact `Sec. / Table / p.` anchors and original quotes when
-  wording matters).
-- Reasons the paper states are separated from reasons reconstructed from the
-  design, which are tagged `[Inferred from design]` in the footnotes.
+- The agent audits both the **full text and key figures/tables** before writing
+  any first-person prose, catching visual design details and plot-only
+  statistics.
+- **Zero-prior-reading & plain intuition first:** every model, construct, or
+  metric is introduced through its intuitive role before a tradeoff or result
+  relies on it, written fluently in the user's language without inline citation
+  clutter.
+- **Two-tier data hierarchy:** the spoken narrative stays light and readable
+  (1–3 headline figures only), while exact `p`-values, confidence intervals,
+  hyperparameters, verbatim quotes, and `Sec. / Table / Fig. / p.` anchors live
+  inside **3 to 6 grouped superscript footnotes** (`¹`, `²`, `³`) at the bottom
+  of each turn.
+- **Clear epistemic tags:** paper-stated rationale gets a plain anchor; reasons
+  reconstructed from design choices are marked `[Inferred from design]`;
+  counterfactuals and unstated cracks spotted from outside the paper are marked
+  `[Analyst perspective]`.
 - The "I" talks about research logic only: problems, options, constraints,
   evidence.
 
@@ -191,8 +198,8 @@ summary, a Mode 1 excerpt, and one full Mode 2 turn. A sample from Mode 1:
 ## Repository layout
 
 ```text
-SKILL.md                     workflow: intake, lens, audit, grounding rules, four stages
-references/                  one lens per paper type, plus the Mode 2 protocol
+SKILL.md                     entry workflow: text & figure intake, lens, audit, grounding rules, mode routing
+references/                  three paper-type lenses, plus Mode 1 (walkthrough) and Mode 2 (sparring) protocols
 examples/                    worked example on an open-access paper
 assets/                      README overview visuals (English and Chinese)
 ```

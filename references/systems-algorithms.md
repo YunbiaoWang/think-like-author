@@ -28,13 +28,16 @@ what it lets the author attribute.
   model does it unpredictably)? The two call for different papers.
 - Which assumption in prior systems does this paper refuse?
 
-## Stage 2 questions: carving the scope
+## Stage 2 questions: carving the scope & blueprint
 
 - What does the system deliberately decline to do, and where is that boundary
   enforced: in the prompt, the schema, the objective, or the evaluation?
 - Which part of the problem is handed to an existing component so the paper
   can focus on one contribution?
 - What is the stated operating range (task, timescale, hardware)?
+- **Blueprint check:** trace one concrete input from start to output in plain
+  language, naming each module's job in one line before Stage 3 dissects
+  interfaces or training signals.
 
 ## Stage 3 questions: the hard tradeoffs
 
@@ -68,7 +71,7 @@ component is for.
 Find the latency or cost measurements, the configuration chosen on a
 quality-cost curve, and the behaviors the offline protocol cannot observe.
 
-## Stage 4 questions: verdict, near-misses, next seeds
+## Stage 4 questions: verdict, blind spots, next seeds
 
 - Which result did the paper have to explain: a baseline that failed in an
   unexpected way, a metric that moved the wrong direction, a component that
@@ -78,16 +81,18 @@ quality-cost curve, and the behaviors the offline protocol cannot observe.
   training.
 - What does the limitations section concede about synthetic data, teacher
   dependence, or missing closed-loop tests?
+- **Unstated cracks (outsider check):** where could baseline unfairness,
+  data leakage, prompt tuning asymmetry, or offline-to-live mismatch quietly
+  inflate the reported gain?
 - Which follow-up would turn the offline claim into a deployment claim?
 
-## Marking inferences
+## Footnote precision (this lens)
 
-Systems papers usually state design reasons in the method or discussion; anchor
-them in the end footnotes via superscript numbers. Reasons the paper leaves
-implicit (cost of annotation, engineering convenience, hardware limits) get a
-superscript number in prose and are marked `[Inferred from design]` beside the
-anchored design fact in **Sources & Notes**. Metric values, model sizes, and
-latency figures are copied from the paper exactly.
+Pair implicit engineering reasons (annotation cost, hardware ceiling, latency
+cap) with their anchored design fact (`[Inferred from design]` in footnotes).
+Keep narrative prose focused on what moved and why, and place exact benchmark
+scores, model parameter counts, hardware specs, and latency/cost numbers in the
+turn's footnotes.
 
 ## Habit patterns for the checklist
 
