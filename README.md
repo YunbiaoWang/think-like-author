@@ -169,7 +169,7 @@ Read papers and save walkthroughs as Zotero child notes directly inside Zotero's
 1. Download [`think-like-author-zotero.xpi`](https://raw.githubusercontent.com/YunbiaoWang/think-like-author/main/zotero-plugin/dist/think-like-author-zotero.xpi) — **no `git clone` required** (the `.xpi` bundles the UI, local bridge, and `think-like-author` skill together).
 2. In Zotero, open **Tools → Plugins**, click the gear icon, choose **Install Plugin From File...**, and select the downloaded `.xpi`.
 3. Select any paper (or open its PDF), click the **Think Like Author** icon in the right sidebar (or right-click the item → *Think Like Author*), and start **Mode 1**, **Mode 2**, or freeform Q&A. The local bridge starts automatically in the background, and future Zotero auto-updates upgrade the UI, bridge, and skill together (SHA-256 verified via `update.json`).
-4. **Resizable chat & flexible note saving:** drag the bottom handle (or click **Expand**) to resize the chat pane, and save a single reply, **highlighted text (via right-click or button)**, checked messages, or the full conversation to a new or existing Zotero child note.
+4. **Resizable chat & flexible note saving:** drag the bottom handle (or click **Expand**) to resize the chat pane, and save **AI-recommended note cards** (distilled on demand without touching the conversation), a single reply, **highlighted text (via right-click or button)**, checked messages, or the full conversation to a new or existing Zotero child note.
 
 See [`zotero-plugin/README.md`](./zotero-plugin/README.md) for profile storage details, configuration options, security controls, and rebuilding from source (`node zotero-plugin/build.mjs`).
 

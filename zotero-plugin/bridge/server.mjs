@@ -31,12 +31,15 @@ import {
   argvPromptFits,
   LineDecoder,
   TailBuffer,
+  sanitizeRecommendMessages,
+  buildRecommendPrompt,
+  parseRecommendedNotes,
 } from './cli-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
@@ -249,14 +252,14 @@ function killTree(child) {
   } catch {}
 }
 
-function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, onSessionId, onDone, onError }) {
+function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, statusLabel = '', onDelta = () => {}, onStatus = () => {}, onSessionId = () => {}, onDone, onError }) {
   const bin = resolveBackendBinary(backend);
   if (!bin) {
     onError(`未在本机找到 ${backend} CLI，请先安装或切换其他后端。`);
     return null;
   }
 
-  const pdfDir = pdfPath && fs.existsSync(pdfPath) ? path.dirname(pdfPath) : null;
+  const pdfDir = !noTools && pdfPath && fs.existsSync(pdfPath) ? path.dirname(pdfPath) : null;
   // cmd.exe cannot start in a UNC folder, so a shim-launched CLI gets a local working directory
   const pdfDirUsable = pdfDir && !(bin.viaShell && /^\\\\/.test(pdfDir));
   const cwd = [pdfDirUsable ? pdfDir : null, SKILL_DIR, os.homedir()].find((d) => d && fs.existsSync(d)) || process.cwd();
@@ -281,16 +284,20 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
       '--output-format', 'stream-json',
       '--verbose',
       '--include-partial-messages',
-      '--allowedTools', 'Read,Bash,Glob,Grep',
     ];
-    if (pdfDir) args.push('--add-dir', pdfDir);
-    if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
+    if (!noTools) {
+      args.push('--allowedTools', 'Read,Bash,Glob,Grep');
+      if (pdfDir) args.push('--add-dir', pdfDir);
+      if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
+    }
     if (sessionId) args.push('--resume', sessionId);
   } else if (backend === 'agy') {
     useStdin = false;
     args = ['--output-format', 'stream-json', '--mode', 'auto'];
-    if (pdfDir) args.push('--add-dir', pdfDir);
-    if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
+    if (!noTools) {
+      if (pdfDir) args.push('--add-dir', pdfDir);
+      if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
+    }
     if (sessionId) args.push('--resume', sessionId);
     args.push('-p', prompt);
     // agy takes the prompt as a command-line argument, which the OS limits in length
@@ -310,7 +317,7 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
     }
   }
 
-  onStatus(`正在通过 ${backend} 读取论文并生成回复...`);
+  onStatus(statusLabel || `正在通过 ${backend} 读取论文并生成回复...`);
 
   const launchLabel = bin.source && bin.source !== bin.cmd
     ? `${bin.source} → ${[bin.cmd, ...bin.prefixArgs].join(' ')}`
@@ -644,6 +651,7 @@ async function handleRequest(req, res) {
       const body = await readJsonBody(req);
       const key = sessionKey(textField(body.itemKey), textField(body.backend));
       cancelRun(key);
+      cancelRun(`recommend::${key}`);
       delete sessions[key];
       saveSessions();
       return sendJson(res, 200, { ok: true });
@@ -711,6 +719,7 @@ async function handleRequest(req, res) {
 
     cancelRun(key);
     if (body.reset) {
+      cancelRun(`recommend::${key}`);
       delete sessions[key];
       saveSessions();
     }
@@ -852,6 +861,137 @@ async function handleRequest(req, res) {
 
     log(`chat ${backend} ${itemKey} mode=${mode} resume=${priorSessionId ? 'yes' : 'no'}`);
     start(priorSessionId, false);
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/recommend-notes') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+
+    const { backends, defaultBackend } = detectBackends();
+    const backend = textField(body.backend) || defaultBackend;
+    if (backend && !BACKENDS.includes(backend)) {
+      return sendJson(res, 400, { ok: false, error: `未知的后端：${backend.slice(0, 40)}` });
+    }
+    if (!backend || !backends[backend]) {
+      const refreshed = detectBackends(true);
+      if (!backend || !refreshed.backends[backend]) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: backend
+            ? `未在本机找到 ${backend} CLI，请先安装它，或在侧边栏切换到其他后端。`
+            : '未检测到可用的本地 CLI（claude / agy / codex）。',
+        });
+      }
+    }
+
+    const itemKey = textField(body.itemKey) || 'default';
+    let messages = sanitizeRecommendMessages(body.messages);
+    if (!messages.length) {
+      messages = sanitizeRecommendMessages(peekSession(itemKey, backend)?.messages);
+    }
+    if (!messages.some((m) => m.role === 'assistant')) {
+      return sendJson(res, 400, { ok: false, error: '当前对话还没有可提炼的 AI 回复，请先拆解论文或提问。' });
+    }
+
+    const promptArgs = {
+      title: textField(body.title),
+      authors: textField(body.authors),
+      year: textField(body.year),
+      messages,
+    };
+    let prompt = buildRecommendPrompt(promptArgs);
+    if (backend === 'agy') {
+      // agy receives the prompt on its command line: trim transcript budget until it fits
+      const bin = resolveBackendBinary(backend);
+      const fits = (p) => argvPromptFits([bin?.cmd || backend, '-p', p], { viaShell: bin?.viaShell, reserve: 2000 });
+      for (const budget of [
+        { maxMessages: 16, maxTotalChars: 20000 },
+        { maxMessages: 10, maxTotalChars: 12000 },
+        { maxMessages: 6, maxTotalChars: 6000 },
+        { maxMessages: 4, maxTotalChars: 3000 },
+        { maxMessages: 2, maxTotalChars: 1600 },
+      ]) {
+        if (fits(prompt)) break;
+        prompt = buildRecommendPrompt({ ...promptArgs, ...budget });
+      }
+    }
+
+    const recKey = `recommend::${sessionKey(itemKey, backend)}`;
+    cancelRun(recKey);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let clientGone = false;
+    let child = null;
+    let settled = false;
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+    }, HEARTBEAT_MS);
+
+    const finish = () => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (activeRuns.get(recKey) === run) activeRuns.delete(recKey);
+      if (!res.writableEnded) res.end();
+    };
+
+    const run = {
+      cancel() {
+        if (settled) return;
+        clientGone = true;
+        killTree(child);
+        writeSse(res, 'error', { message: '这次推荐提炼已被新的请求取消。' });
+        finish();
+      },
+    };
+    activeRuns.set(recKey, run);
+
+    res.on('close', () => {
+      if (settled) return;
+      clientGone = true;
+      killTree(child);
+      clearInterval(heartbeat);
+      if (activeRuns.get(recKey) === run) activeRuns.delete(recKey);
+      log(`Client disconnected, stopped ${backend} recommend-notes for ${itemKey}`);
+    });
+
+    log(`recommend-notes ${backend} ${itemKey} messages=${messages.length}`);
+    child = spawnCliTurn({
+      backend,
+      prompt,
+      pdfPath: '',
+      sessionId: null,
+      noTools: true,
+      statusLabel: `正在用 ${backend} 提炼值得存入笔记的要点...`,
+      onStatus: (text) => writeSse(res, 'status', { text }),
+      onDone: ({ fullText }) => {
+        if (clientGone) return;
+        const { items, fallback } = parseRecommendedNotes(fullText);
+        if (!items.length) {
+          writeSse(res, 'error', { message: 'AI 没有返回可整理的笔记建议，请再试一次。' });
+        } else {
+          writeSse(res, 'done', { items, fallback, backend, messageCount: messages.length });
+        }
+        finish();
+      },
+      onError: (msg) => {
+        if (clientGone) return;
+        writeSse(res, 'error', { message: String(msg || '提炼推荐笔记失败') });
+        finish();
+      },
+    });
+    if (!child && !settled) finish();
     return;
   }
 

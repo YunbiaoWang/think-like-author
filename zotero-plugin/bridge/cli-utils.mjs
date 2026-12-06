@@ -496,3 +496,253 @@ export function withPathPrepended(env, dir) {
   if (!parts.includes(dir.toLowerCase())) out[key] = current ? `${dir}${path.delimiter}${current}` : dir;
   return out;
 }
+
+// ---------- Note-recommendation prompt & resilient JSON parser ----------
+
+/** Keep only valid user/assistant turns with non-empty text. */
+export function sanitizeRecommendMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  const out = [];
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    if (m.error || m.failed || m.live) continue;
+    const content = typeof m.content === 'string' ? m.content.trim() : '';
+    if (!content) continue;
+    out.push({ role: m.role, content });
+  }
+  return out;
+}
+
+/**
+ * Build a stateless, tool-free prompt asking the CLI to distill a paper discussion into
+ * 3-6 high-signal, checkable note cards. Stays strictly grounded in the provided transcript
+ * and trims gracefully to stay inside `maxTotalChars` (essential for agy's argv limit).
+ */
+export function buildRecommendPrompt({
+  title = '',
+  authors = '',
+  year = '',
+  messages = [],
+  maxMessages = 20,
+  maxTotalChars = 32000,
+} = {}) {
+  const clean = sanitizeRecommendMessages(messages);
+  const recent = maxMessages > 0 ? clean.slice(-maxMessages) : clean;
+  const totalRaw = recent.reduce((sum, m) => sum + m.content.length, 0);
+  const perMsgCap =
+    totalRaw > maxTotalChars && recent.length > 0
+      ? Math.max(240, Math.floor(maxTotalChars / recent.length))
+      : Infinity;
+
+  let remaining = maxTotalChars;
+  const transcriptLines = [];
+  for (const m of recent) {
+    if (remaining <= 0) break;
+    const who = m.role === 'user' ? '读者' : '作者视角回复';
+    const limit = Math.min(perMsgCap, remaining);
+    let body = m.content;
+    if (body.length > limit) {
+      const cut = Math.max(40, limit - 12);
+      body = `${body.slice(0, cut).trimEnd()}…（已截断）`;
+    }
+    remaining -= body.length;
+    transcriptLines.push(`【${who}】\n${body}`);
+  }
+
+  const meta = [];
+  if (title) meta.push(`论文标题：${title}`);
+  if (authors) meta.push(`作者：${authors}`);
+  if (year) meta.push(`年份：${year}`);
+
+  const assistantCount = recent.filter((m) => m.role === 'assistant').length;
+  const countHint = assistantCount <= 1 ? '2 到 4 条' : '3 到 6 条';
+
+  return [
+    '你正在帮科研读者整理 Zotero 文献笔记。请严格且仅依据下方「对话记录」，提炼出最值得存入这篇论文 Zotero 笔记的精华卡片。',
+    '',
+    '硬性要求：',
+    '1. 无需调用任何工具、无需读取任何本地文件或运行命令，只根据下方对话记录直接输出。',
+    '2. 绝对不要编造对话里没出现的数据、结论或页码；如果对话里有具体数字、章节/图表/页码出处或 `[按设计反推]` / `[分析视角]` 等标注，请在对应卡片里保留。',
+    '3. 去掉寒暄、过渡句和重复铺垫，把多轮零散讨论合并浓缩为高密度、可复用的科研笔记条目。',
+    `4. 提炼 ${countHint} 互不重复的卡片。推荐分类标签（按内容选用，可结合对话语言）：核心痛点、方法骨架、关键取舍、隐蔽硬伤、可迁移习惯、追问收获。`,
+    '5. 与对话主要语言保持一致（中文对话输出中文卡片，英文对话输出英文卡片）。',
+    '6. 只输出一个合法 JSON 对象，不要输出 JSON 之外的解释文字，格式严格如下：',
+    '```json',
+    '{',
+    '  "items": [',
+    '    {',
+    '      "category": "关键取舍",',
+    '      "title": "8-24字的信息密集标题",',
+    '      "reason": "一句话说明为什么值得存入笔记（10-32字）",',
+    '      "markdown": "精炼的 Markdown 正文（2-6行或要点列表，保留关键数据与出处）"',
+    '    }',
+    '  ]',
+    '}',
+    '```',
+    ...(meta.length ? ['', '论文信息：', ...meta] : []),
+    '',
+    '=== 对话记录 ===',
+    transcriptLines.join('\n\n'),
+  ].join('\n');
+}
+
+/** Find balanced JSON object or array slices in arbitrary text, respecting quoted strings. */
+function extractBalancedJsonCandidates(text) {
+  const out = [];
+  let steps = 0;
+  const MAX_STEPS = 200000;
+  for (let i = 0; i < text.length && out.length < 30 && steps < MAX_STEPS; i++) {
+    const open = text[i];
+    if (open !== '{' && open !== '[') continue;
+    const close = open === '{' ? '}' : ']';
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let j = i; j < text.length && steps < MAX_STEPS; j++) {
+      steps++;
+      const ch = text[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === open) {
+        depth++;
+      } else if (ch === close) {
+        depth--;
+        if (depth === 0) {
+          out.push(text.slice(i, j + 1));
+          i = j;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeRecommendItem(raw, idx) {
+  if (!raw || typeof raw !== 'object') return null;
+  const markdown = String(raw.markdown ?? raw.content ?? raw.body ?? raw.text ?? '').trim();
+  if (!markdown) return null;
+  const category = String(raw.category ?? raw.tag ?? raw.type ?? '核心要点')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 24) || '核心要点';
+  let title = String(raw.title ?? raw.heading ?? raw.summary ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+  if (!title) {
+    const firstLine = markdown.split(/\r?\n/).find((l) => l.trim()) || '';
+    title = firstLine.replace(/^[#>*\-\d.\s`]+/, '').trim() || `推荐要点 #${idx + 1}`;
+  }
+  title = title.slice(0, 80);
+  const reason = String(raw.reason ?? raw.why ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 140);
+  return { id: `rec-${idx + 1}`, category, title, reason, markdown };
+}
+
+function extractItemsFromParsed(parsed) {
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.items)
+      ? parsed.items
+      : Array.isArray(parsed?.notes)
+        ? parsed.notes
+        : Array.isArray(parsed?.recommendations)
+          ? parsed.recommendations
+          : null;
+  if (!list) return null;
+  const items = [];
+  for (const raw of list) {
+    const item = normalizeRecommendItem(raw, items.length);
+    if (item) items.push(item);
+    if (items.length >= 8) break;
+  }
+  return items.length ? items : null;
+}
+
+/** Split heading-structured Markdown into fallback cards if a model ignores JSON formatting. */
+function fallbackMarkdownCards(text) {
+  const cleaned = text
+    .replace(/^```(?:markdown|md)?\s*\r?\n/i, '')
+    .replace(/\r?\n```\s*$/, '')
+    .trim();
+  if (!cleaned) return [];
+
+  const lines = cleaned.split(/\r?\n/);
+  const sections = [];
+  let current = null;
+  for (const line of lines) {
+    const h = /^\s*#{2,3}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (h) {
+      if (current) sections.push(current);
+      current = { heading: h[1].trim(), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  const items = [];
+  for (const sec of sections) {
+    const body = sec.lines.join('\n').trim();
+    if (!body) continue;
+    let category = '核心要点';
+    let title = sec.heading;
+    const tagMatch = /^[【\[]([^】\]]{1,20})[】\]]\s*(.+)$/.exec(title);
+    if (tagMatch) {
+      category = tagMatch[1].trim();
+      title = tagMatch[2].trim();
+    }
+    const item = normalizeRecommendItem({ category, title, reason: '', markdown: body }, items.length);
+    if (item) items.push(item);
+    if (items.length >= 8) break;
+  }
+
+  if (items.length) return items;
+  return [
+    {
+      id: 'rec-1',
+      category: '精华提炼',
+      title: '对话要点整理',
+      reason: '从当前对话自动提炼的精华内容',
+      markdown: cleaned,
+    },
+  ];
+}
+
+/**
+ * Parse recommended note cards from a CLI response. Tries bare JSON, fenced JSON blocks,
+ * balanced JSON extraction, and finally heading-based Markdown fallback so minor formatting
+ * deviations never fail the user.
+ */
+export function parseRecommendedNotes(rawText) {
+  const text = String(rawText ?? '').trim();
+  if (!text) return { items: [], fallback: false };
+
+  const candidates = [text];
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    if (m[1]?.trim()) candidates.push(m[1].trim());
+  }
+  for (const slice of extractBalancedJsonCandidates(text)) {
+    candidates.push(slice);
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      const items = extractItemsFromParsed(parsed);
+      if (items) return { items, fallback: false };
+    } catch {}
+  }
+
+  const fallbackItems = fallbackMarkdownCards(text);
+  return { items: fallbackItems, fallback: fallbackItems.length > 0 };
+}

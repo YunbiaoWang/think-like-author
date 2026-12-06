@@ -467,3 +467,42 @@ test('append targets: notes written by this plugin come first, then the most rec
   ]);
   assert.deepEqual(Array.from(tie, (t) => t.id), [9, 7, 8]);
 });
+
+// ---------- Recommended note cards ----------
+
+test('recommended cards: assemble into structured Markdown, safe note HTML and clean drawer labels', () => {
+  const cards = [
+    {
+      id: 'rec-1',
+      category: '关键取舍',
+      title: '边界写进输出语法',
+      reason: '可量化验证',
+      markdown: '- 越界率降到 **0.92%**（Table 6）',
+    },
+    {
+      id: 'rec-2',
+      category: '隐蔽硬伤',
+      title: '样本 <script>alert(1)</script>',
+      markdown: '仅在模拟器验证，p < 0.05。',
+    },
+    { id: 'rec-3', category: '空卡片', title: '空', markdown: '   ' },
+  ];
+
+  const md = plugin._recommendedCardsToMarkdown(cards);
+  assert.equal(
+    md,
+    '## 【关键取舍】边界写进输出语法\n\n- 越界率降到 **0.92%**（Table 6）\n\n## 【隐蔽硬伤】样本 <script>alert(1)</script>\n\n仅在模拟器验证，p < 0.05。',
+  );
+  const html = noteHtml(md);
+  assert.match(html, /<h3>【关键取舍】边界写进输出语法<\/h3>/);
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!html.includes('<script>'));
+
+  assert.equal(plugin._recommendedCardsLabel([cards[0]]), '推荐笔记：边界写进输出语法');
+  assert.equal(plugin._recommendedCardsLabel(cards), '推荐笔记 (2 条)');
+  assert.equal(plugin._recommendedCardsLabel([]), '推荐笔记');
+  assert.equal(
+    plugin._recommendedCardsLabel([{ title: '这是一个非常长非常长非常长非常长超过二十二个字的标题', markdown: 'x' }]),
+    '推荐笔记：这是一个非常长非常长非常长非常长超过二十二…',
+  );
+});

@@ -131,7 +131,7 @@ git clone https://github.com/YunbiaoWang/think-like-author .agents/skills/think-
 1. 直接下载 [`think-like-author-zotero.xpi`](https://raw.githubusercontent.com/YunbiaoWang/think-like-author/main/zotero-plugin/dist/think-like-author-zotero.xpi)——**无需 `git clone`**（`.xpi` 已自包含界面、本地桥接脚本与 `think-like-author` skill）。
 2. 打开 Zotero，进入 **工具 → 插件**，点右上角齿轮 → **从文件安装插件...**，选中刚才下载的 `.xpi`。
 3. 选中任意论文（或打开其 PDF），点右侧边栏的 **Think Like Author** 图标（或右键文献 → `Think Like Author`）即可开始 **分步复盘 (Mode 1)**、**决策闯关 (Mode 2)** 或自由提问；本地桥接会在后台自动启动，后续在 Zotero 内自动更新插件时，界面、桥接和 skill 会通过 `update.json`（带 SHA-256 校验）一并热更新。
-4. **可调对话区与灵活存笔记**：可拖动底部手柄或点击「加高」自由调整对话区高度；支持单条回复、**划选文字（支持选中后直接右键存入）**、勾选多条消息或整段对话，自由新建或追加到论文已有 Zotero 子笔记。
+4. **可调对话区与灵活存笔记**：可拖动底部手柄或点击「加高」自由调整对话区高度；支持 **AI 按需提炼的「推荐笔记」卡片**（不污染原对话、自由勾选保存）、单条回复、**划选文字（支持选中后直接右键存入）**、勾选多条消息或整段对话，自由新建或追加到论文已有 Zotero 子笔记。
 
 更多存储路径、配置项、本地访问控制与二次打包方式（`node zotero-plugin/build.mjs`）见 [`zotero-plugin/README.md`](./zotero-plugin/README.md)。
 

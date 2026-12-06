@@ -117,6 +117,32 @@
       .join("\n\n---\n\n");
   }
 
+  /** Markdown for chosen recommendation cards: each card becomes a clean sub-section. */
+  function recommendedCardsToMarkdown(cards) {
+    return (cards || [])
+      .map((card) => {
+        const body = String(card?.markdown ?? "").trim();
+        if (!body) return "";
+        const cat = String(card?.category ?? "").trim();
+        const title = String(card?.title ?? "").trim();
+        const head = title ? (cat ? `## 【${cat}】${title}` : `## ${title}`) : cat ? `## 【${cat}】` : "";
+        return head ? `${head}\n\n${body}` : body;
+      })
+      .filter(Boolean)
+      .join("\n\n");
+  }
+
+  /** Short label shown in the save drawer for one or more chosen recommendation cards. */
+  function recommendedCardsLabel(cards) {
+    const list = (cards || []).filter((c) => String(c?.markdown ?? "").trim());
+    if (list.length === 1) {
+      const title = String(list[0].title || "").trim();
+      if (title) return `推荐笔记：${title.length > 22 ? `${title.slice(0, 21)}…` : title}`;
+      return "推荐笔记";
+    }
+    return list.length > 1 ? `推荐笔记 (${list.length} 条)` : "推荐笔记";
+  }
+
   /** Notes offered as append targets: this plugin's notes first, most recently modified first. */
   function sortNoteTargets(list) {
     return [...list].sort(
@@ -1011,6 +1037,122 @@
 .tla-drawer-text { min-height: 110px; max-height: 320px; font-size: 0.92em; }
 .tla-drawer-err { font-size: 0.9em; color: var(--accent-red, #db2c3a); overflow-wrap: anywhere; }
 .tla-drawer-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.tla-rec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--tla-border);
+  background: var(--tla-soft);
+}
+.tla-rec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tla-rec-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+.tla-rec-heading { font-weight: 600; font-size: 0.95em; white-space: nowrap; }
+.tla-rec-meta {
+  font-size: 0.84em;
+  color: var(--tla-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tla-rec-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tla-rec-stale { font-size: 0.83em; color: var(--accent-orange, #c77700); }
+.tla-rec-loading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 2px;
+  font-size: 0.9em;
+  color: var(--tla-muted);
+}
+.tla-rec-err-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tla-rec-err { font-size: 0.9em; color: var(--accent-red, #db2c3a); overflow-wrap: anywhere; flex: 1 1 140px; }
+.tla-rec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-inline-end: 2px;
+  scrollbar-width: thin;
+}
+.tla-rec-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--tla-border);
+  background: var(--tla-surface);
+}
+.tla-rec-card.checked { border-color: color-mix(in srgb, var(--tla-accent) 65%, transparent); }
+.tla-rec-card.saved { opacity: 0.8; }
+.tla-rec-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.tla-rec-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  cursor: pointer;
+}
+.tla-rec-cat {
+  display: inline-block;
+  font-size: 0.78em;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tla-accent) 14%, transparent);
+  color: var(--tla-accent);
+  white-space: nowrap;
+}
+.tla-rec-saved-badge {
+  display: inline-block;
+  font-size: 0.78em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-green, #39bf68) 16%, transparent);
+  color: var(--accent-green, #2e9e56);
+  white-space: nowrap;
+}
+.tla-rec-card-title { font-weight: 600; font-size: 0.92em; overflow-wrap: anywhere; }
+.tla-rec-reason { font-size: 0.84em; color: var(--tla-muted); overflow-wrap: anywhere; }
+.tla-rec-md {
+  font-size: 0.88em;
+  padding-top: 4px;
+  border-top: 1px solid var(--tla-soft);
+  overflow-wrap: anywhere;
+  -moz-user-select: text;
+  user-select: text;
+}
+.tla-rec-md > :first-child { margin-top: 0; }
+.tla-rec-md > :last-child { margin-bottom: 0; }
+.tla-rec-card-foot { display: flex; justify-content: flex-end; gap: 5px; margin-top: 2px; }
+.tla-rec-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .tla-empty {
   padding: 10px;
   border-radius: 6px;
@@ -1143,6 +1285,19 @@
       this.startedAt = 0;
       this.loaded = false;
       this.abortCtrl = null;
+      this.rec = {
+        open: false,
+        running: false,
+        status: "",
+        startedAt: 0,
+        items: [],
+        selected: new Set(),
+        savedIds: new Set(),
+        messageCount: 0,
+        error: "",
+        fallback: false,
+        abortCtrl: null,
+      };
       this.listeners = new Set();
     }
 
@@ -1291,6 +1446,7 @@
       this.notifyTimer = null;
       for (const conv of this.conversations.values()) {
         this.stopRun(conv);
+        this.stopRecommend(conv);
       }
       for (const view of this.views.values()) {
         view.destroy();
@@ -2098,8 +2254,35 @@
       }
     },
 
+    stopRecommend(conv) {
+      if (conv?.rec?.abortCtrl) {
+        try {
+          conv.rec.abortCtrl.abort();
+        } catch {}
+      }
+    },
+
+    clearRecommendations(conv) {
+      if (!conv?.rec) return;
+      this.stopRecommend(conv);
+      const rec = conv.rec;
+      rec.open = false;
+      rec.running = false;
+      rec.status = "";
+      rec.startedAt = 0;
+      rec.items = [];
+      rec.selected = new Set();
+      rec.savedIds = new Set();
+      rec.messageCount = 0;
+      rec.error = "";
+      rec.fallback = false;
+      rec.abortCtrl = null;
+      conv.emit("rec");
+    },
+
     async resetConversation(conv) {
       this.stopRun(conv);
+      this.clearRecommendations(conv);
       conv.messages = [];
       conv.loaded = true;
       conv.emit("messages");
@@ -2116,6 +2299,137 @@
     },
 
     /**
+     * Ask the local CLI to distill the current conversation into checkable note cards.
+     * Stateless: never touches the paper's CLI session or sessions.json, and stays alive
+     * across item/tab switches just like startRun().
+     */
+    async startRecommend(conv, paper) {
+      if (!conv || !paper || conv.rec.running) return;
+      const savable = conv.messages.filter(isSavableMessage);
+      const rec = conv.rec;
+      if (!savable.some((m) => m.role === "assistant")) {
+        rec.open = true;
+        rec.error = "当前对话还没有可提炼的 AI 回复，请先拆解论文或提问。";
+        conv.emit("rec");
+        return;
+      }
+
+      rec.open = true;
+      rec.running = true;
+      rec.startedAt = Date.now();
+      rec.status = "连接本地桥接...";
+      rec.error = "";
+      conv.emit("rec");
+
+      const { AbortCtl } = this._fetchEnv();
+      rec.abortCtrl = AbortCtl ? new AbortCtl() : null;
+      const signal = rec.abortCtrl?.signal;
+      let failure = null;
+      let result = null;
+
+      try {
+        await this.ensureBridgeRunning();
+        if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+
+        rec.status = `正在用 ${conv.backend} 提炼值得存入笔记的要点...`;
+        conv.emit("rec-status");
+
+        const res = await this.api("/recommend-notes", {
+          method: "POST",
+          signal,
+          body: {
+            itemKey: conv.paperKey,
+            backend: conv.backend,
+            title: paper.title,
+            authors: paper.authors,
+            year: paper.year,
+            messages: savable.map((m) => ({ role: m.role, content: m.content })),
+          },
+        });
+
+        if (res.status === 404) {
+          throw new Error("当前桥接版本不支持「推荐笔记」，请重启 Zotero 或更新桥接脚本。");
+        }
+        if (!res.ok) {
+          let detail = await res.text();
+          try {
+            detail = JSON.parse(detail).error || detail;
+          } catch {}
+          throw new Error(detail || `桥接返回错误 (${res.status})`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+
+        const processBlock = (block) => {
+          let evName = "message";
+          const dataLines = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) return;
+          let payload;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch {
+            return;
+          }
+          if (evName === "status" && payload.text) {
+            rec.status = payload.text;
+            conv.emit("rec-status");
+          } else if (evName === "done") {
+            result = payload;
+          } else if (evName === "error") {
+            throw new Error(payload.message || "提炼推荐笔记失败");
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const blocks = buf.split(/\r?\n\r?\n/);
+          buf = blocks.pop() ?? "";
+          for (const b of blocks) {
+            if (b.trim()) processBlock(b);
+          }
+        }
+        if (buf.trim()) processBlock(buf);
+        if (!result || !Array.isArray(result.items) || !result.items.length) {
+          throw new Error("与桥接的连接中断或未收到推荐结果");
+        }
+      } catch (err) {
+        failure = err;
+      }
+
+      rec.abortCtrl = null;
+      rec.running = false;
+      rec.status = "";
+
+      if (failure) {
+        const aborted = failure.name === "AbortError" || signal?.aborted;
+        if (aborted) {
+          rec.error = "";
+          if (!rec.items.length) rec.open = false;
+        } else {
+          const msg = String(failure.message || failure);
+          debug(`Recommend notes failed: ${msg}`);
+          rec.error = msg;
+        }
+      } else {
+        rec.items = result.items;
+        rec.selected = new Set(result.items.map((x) => x.id));
+        rec.savedIds = new Set();
+        rec.messageCount = Number(result.messageCount) || savable.length;
+        rec.fallback = Boolean(result.fallback);
+        rec.error = "";
+      }
+      conv.emit("rec");
+    },
+
+    /**
      * Run one turn. The stream belongs to the conversation, so it keeps going when the user
      * selects another item, switches tabs, or collapses the section.
      */
@@ -2128,6 +2442,7 @@
       conv.status = "连接本地桥接...";
       if (conv.pendingReset) reset = true;
       if (reset) {
+        this.clearRecommendations(conv);
         conv.messages = [];
       } else if (!conv.loaded) {
         await this.loadSession(conv);
@@ -2491,6 +2806,41 @@
       const pickCancelBtn = el(doc, "button", "tla-btn tla-btn-sm", "取消");
       pickBar.append(pickAllBtn, pickRepliesBtn, pickNoneBtn, el(doc, "span", "tla-spacer"), pickSaveBtn, pickCancelBtn);
 
+      // AI-recommended note cards panel
+      const recPanel = el(doc, "div", "tla-rec");
+      recPanel.hidden = true;
+      const recHead = el(doc, "div", "tla-rec-head");
+      const recHeadLeft = el(doc, "div", "tla-rec-head-left");
+      const recMeta = el(doc, "span", "tla-rec-meta");
+      recHeadLeft.append(el(doc, "span", "tla-rec-heading", "推荐存入笔记"), recMeta);
+      const recTools = el(doc, "div", "tla-rec-tools");
+      const recAllBtn = el(doc, "button", "tla-btn tla-btn-sm", "全选");
+      const recNoneBtn = el(doc, "button", "tla-btn tla-btn-sm", "清空");
+      const recRefreshBtn = el(doc, "button", "tla-btn tla-btn-sm", "重新提炼");
+      const recCancelBtn = el(doc, "button", "tla-btn tla-btn-sm", "取消提炼");
+      const recCloseBtn = el(doc, "button", "tla-btn tla-btn-sm", "收起");
+      recTools.append(recAllBtn, recNoneBtn, recRefreshBtn, recCancelBtn, recCloseBtn);
+      recHead.append(recHeadLeft, recTools);
+      const recStale = el(doc, "div", "tla-rec-stale", "对话有新增回复，可点「重新提炼」更新推荐");
+      recStale.hidden = true;
+      const recLoading = el(doc, "div", "tla-rec-loading");
+      recLoading.hidden = true;
+      const recLoadDot = el(doc, "span", "tla-dot busy");
+      const recLoadText = el(doc, "span");
+      recLoading.append(recLoadDot, recLoadText);
+      const recErrBox = el(doc, "div", "tla-rec-err-box");
+      recErrBox.hidden = true;
+      const recErrText = el(doc, "div", "tla-rec-err");
+      const recRetryBtn = el(doc, "button", "tla-btn tla-btn-sm", "重试");
+      recErrBox.append(recErrText, recRetryBtn);
+      const recList = el(doc, "div", "tla-rec-list");
+      recList.hidden = true;
+      const recFoot = el(doc, "div", "tla-rec-foot");
+      recFoot.hidden = true;
+      const recSaveBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-primary", "存入所选 (0)");
+      recFoot.append(recSaveBtn);
+      recPanel.append(recHead, recStale, recLoading, recErrBox, recList, recFoot);
+
       // Save-note drawer
       const drawer = el(doc, "div", "tla-drawer");
       drawer.hidden = true;
@@ -2528,11 +2878,13 @@
       textarea.rows = 3;
       const footer = el(doc, "div", "tla-footer");
       const saveGroup = el(doc, "div", "tla-save-group");
+      const recBtn = el(doc, "button", "tla-btn tla-btn-sm tla-recommend-btn", "推荐笔记");
+      recBtn.title = "让 AI 从当前对话提炼最值得存入笔记的要点卡片，自由勾选后保存";
       const selBtn = el(doc, "button", "tla-btn tla-btn-sm tla-save-selection", "划选存笔记");
       const pickBtn = el(doc, "button", "tla-btn tla-btn-sm tla-pick-toggle", "选条存笔记");
       pickBtn.title = "勾选几条消息，一起存入笔记";
       const saveAllBtn = el(doc, "button", "tla-btn tla-btn-sm tla-save-all", "整段对话存入笔记");
-      saveGroup.append(selBtn, pickBtn, saveAllBtn);
+      saveGroup.append(recBtn, selBtn, pickBtn, saveAllBtn);
       const sendWrap = el(doc, "div", "tla-controls");
       const stopBtn = el(doc, "button", "tla-btn", "停止");
       const sendBtn = el(doc, "button", "tla-btn tla-btn-primary", "发送");
@@ -2541,7 +2893,7 @@
       const toast = el(doc, "div", "tla-toast");
       composer.append(textarea, footer, toast);
 
-      root.append(topbar, paperBox, starters, chatBox, resizer, pickBar, drawer, chipsRow, composer);
+      root.append(topbar, paperBox, starters, chatBox, resizer, pickBar, recPanel, drawer, chipsRow, composer);
 
       const runButtons = [btnMode1, btnMode1Full, btnMode2, chipContinue, chipPlain, chipCracks, sendBtn];
 
@@ -2625,6 +2977,9 @@
 
         renderControls() {
           const running = Boolean(this.conv?.running);
+          const rec = this.conv?.rec;
+          const recRunning = Boolean(rec?.running);
+          const recOpen = Boolean(rec?.open);
           const hasPaper = Boolean(this.paper);
           const hasMessages = Boolean(this.conv?.messages.length);
           // Follow-up chips and note saving refer to an earlier reply, so they need one
@@ -2633,20 +2988,147 @@
           stopBtn.hidden = !running;
           resetBtn.disabled = !hasPaper || (!hasMessages && !running);
           expandBtn.disabled = !hasMessages;
+          recBtn.disabled = (!hasReply && !recOpen && !recRunning) || (running && !recOpen);
+          recBtn.classList.toggle("tla-btn-on", recOpen);
+          recBtn.setAttribute("aria-pressed", String(recOpen));
+          recBtn.textContent = recRunning ? "提炼中..." : "推荐笔记";
           saveAllBtn.disabled = !hasReply || running;
           pickBtn.disabled = !hasReply && !this.pickMode;
           chipsRow.hidden = !hasReply;
           backendSelect.disabled = false;
 
-          if (running && !this.tickTimer) {
-            this.tickTimer = setInterval(() => this.renderStatus(), 1000);
-          } else if (!running && this.tickTimer) {
+          if ((running || recRunning) && !this.tickTimer) {
+            this.tickTimer = setInterval(() => {
+              this.renderStatus();
+              this.renderRecommendStatus();
+            }, 1000);
+          } else if (!running && !recRunning && this.tickTimer) {
             clearInterval(this.tickTimer);
             this.tickTimer = null;
           }
           this.renderSelectionButton();
           this.renderPickBar();
           this.renderStatus();
+          this.renderRecommendStatus();
+        },
+
+        // --- AI-recommended note cards
+
+        renderRecommendStatus() {
+          if (this.destroyed) return;
+          const rec = this.conv?.rec;
+          if (!rec || !rec.open) return;
+          if (rec.running) {
+            const secs = Math.max(0, Math.round((Date.now() - rec.startedAt) / 1000));
+            const label = `${rec.status || "正在提炼推荐笔记..."} · ${secs}s`;
+            recLoadText.textContent = label;
+            recMeta.textContent = `提炼中 · ${secs}s`;
+          } else if (rec.items.length) {
+            const count = rec.items.filter((item) => rec.selected.has(item.id)).length;
+            recMeta.textContent = `共 ${rec.items.length} 条 · 已选 ${count} 条`;
+          } else {
+            recMeta.textContent = "";
+          }
+        },
+
+        renderRecommend() {
+          if (this.destroyed) return;
+          const conv = this.conv;
+          const rec = conv?.rec;
+          const show = Boolean(rec && rec.open && this.paper);
+          recPanel.hidden = !show;
+          if (!show) return;
+
+          const running = rec.running;
+          const hasItems = rec.items.length > 0;
+          const savableCount = this.savableMessages().length;
+          const isStale = !running && hasItems && rec.messageCount > 0 && savableCount > rec.messageCount;
+
+          recAllBtn.hidden = running || !hasItems;
+          recNoneBtn.hidden = running || !hasItems;
+          recRefreshBtn.hidden = running;
+          recRefreshBtn.disabled = Boolean(conv.running) || !this.savableMessages().some((m) => m.role === "assistant");
+          recCancelBtn.hidden = !running;
+          recStale.hidden = !isStale;
+          recLoading.hidden = !running;
+          recErrBox.hidden = running || !rec.error;
+          recErrText.textContent = rec.error || "";
+          recList.hidden = running || !hasItems;
+          recFoot.hidden = running || !hasItems;
+
+          if (!running && hasItems) {
+            const frag = doc.createDocumentFragment();
+            for (const item of rec.items) {
+              const checked = rec.selected.has(item.id);
+              const saved = rec.savedIds.has(item.id);
+              const card = el(doc, "div", `tla-rec-card${checked ? " checked" : ""}${saved ? " saved" : ""}`);
+
+              const box = el(doc, "input", "tla-pick");
+              box.type = "checkbox";
+              box.checked = checked;
+              box.title = "勾选后一起存入笔记";
+              const syncCheck = () => {
+                if (box.checked) rec.selected.add(item.id);
+                else rec.selected.delete(item.id);
+                card.classList.toggle("checked", box.checked);
+                this.syncRecommendSelection();
+              };
+              box.addEventListener("change", syncCheck);
+
+              const cardBody = el(doc, "div", "tla-rec-body");
+              const cardHead = el(doc, "div", "tla-rec-card-head");
+              cardHead.append(el(doc, "span", "tla-rec-cat", item.category || "核心要点"));
+              if (saved) cardHead.append(el(doc, "span", "tla-rec-saved-badge", "已存入"));
+              cardHead.append(el(doc, "span", "tla-rec-card-title", item.title || "推荐要点"));
+              cardHead.addEventListener("click", () => {
+                box.checked = !box.checked;
+                syncCheck();
+              });
+              cardBody.appendChild(cardHead);
+
+              if (item.reason) {
+                cardBody.appendChild(el(doc, "div", "tla-rec-reason", `推荐理由：${item.reason}`));
+              }
+
+              const mdNode = el(doc, "div", "tla-rec-md");
+              renderMarkdownToNode(doc, mdNode, item.markdown);
+              cardBody.appendChild(mdNode);
+
+              const cardFoot = el(doc, "div", "tla-rec-card-foot");
+              const saveOneBtn = el(doc, "button", "tla-btn tla-btn-sm", "仅存这条");
+              saveOneBtn.addEventListener("click", () => {
+                const targetConv = conv;
+                this.openDrawer({
+                  markdown: recommendedCardsToMarkdown([item]),
+                  label: recommendedCardsLabel([item]),
+                  afterSave: () => {
+                    targetConv.rec.savedIds.add(item.id);
+                    targetConv.rec.selected.delete(item.id);
+                    targetConv.emit("rec");
+                  },
+                });
+              });
+              cardFoot.appendChild(saveOneBtn);
+              cardBody.appendChild(cardFoot);
+
+              card.append(box, cardBody);
+              frag.appendChild(card);
+            }
+            recList.replaceChildren(frag);
+          } else {
+            recList.replaceChildren();
+          }
+          this.syncRecommendSelection();
+          this.renderRecommendStatus();
+        },
+
+        syncRecommendSelection() {
+          const rec = this.conv?.rec;
+          if (!rec) return;
+          const chosen = rec.items.filter((item) => rec.selected.has(item.id));
+          recSaveBtn.textContent = `存入所选 (${chosen.length})`;
+          recSaveBtn.disabled = !chosen.length;
+          this.renderRecommendStatus();
         },
 
         // --- chat height
@@ -2916,7 +3398,10 @@
           if (current && draftText.value.trim() && draftText.value !== current.initialText) {
             draftText.value = `${draftText.value.replace(/\s+$/, "")}\n\n---\n\n${text}`;
             current.initialText = null;
-            if (afterSave) current.afterSave = afterSave;
+            if (afterSave) {
+              const prev = current.afterSave;
+              current.afterSave = prev ? () => { prev(); afterSave(); } : afterSave;
+            }
             this.showDrawerError("");
             this.showToast("已加到待存内容的末尾");
           } else {
@@ -3029,7 +3514,7 @@
                 "div",
                 "tla-empty",
                 this.paper
-                  ? "点上方「分步复盘」或「决策闯关」，用作者视角拆解这篇论文；也可以在下方直接提问。单条回复、划选的文字、勾选的几条消息或整段对话，都可以存入这篇论文的 Zotero 笔记。"
+                  ? "点上方「分步复盘」或「决策闯关」，用作者视角拆解这篇论文；也可以在下方直接提问。单条回复、划选文字、勾选消息、AI 推荐要点或整段对话，都可以存入这篇论文的 Zotero 笔记。"
                   : "选中一篇文献或它的 PDF 后即可开始。"
               )
             );
@@ -3135,9 +3620,15 @@
             this.scheduleLiveRender();
           } else if (type === "status") {
             this.renderStatus();
+          } else if (type === "rec-status") {
+            this.renderRecommendStatus();
+          } else if (type === "rec") {
+            this.renderRecommend();
+            this.renderControls();
           } else {
             const stick = type !== "finished" || this.isNearBottom();
             this.renderMessages({ stick });
+            this.renderRecommend();
             this.renderControls();
             if (type === "finished") {
               this.showToast(this.conv?.lastError || "", Boolean(this.conv?.lastError));
@@ -3222,6 +3713,7 @@
           this.renderPaper();
           this.applyChatHeight();
           this.renderMessages();
+          this.renderRecommend();
           this.renderControls();
           this.showToast(this.conv?.lastError && !this.conv.running ? this.conv.lastError : "", true);
 
@@ -3358,6 +3850,78 @@
         view.openDrawer({ markdown: text, label: "划选摘录" });
       });
 
+      recList.addEventListener("click", (e) => {
+        const link = e.target.closest?.(".tla-link");
+        if (link?.dataset.href) {
+          e.preventDefault();
+          Zotero.launchURL(link.dataset.href);
+        }
+      });
+
+      recBtn.addEventListener("click", () => {
+        if (!view.conv || !view.paper) return;
+        const rec = view.conv.rec;
+        if (rec.open) {
+          rec.open = false;
+          view.conv.emit("rec");
+          return;
+        }
+        const savableCount = view.savableMessages().length;
+        if (rec.running || (rec.items.length > 0 && rec.messageCount === savableCount)) {
+          rec.open = true;
+          view.conv.emit("rec");
+          try {
+            recPanel.scrollIntoView({ block: "nearest" });
+          } catch {}
+          return;
+        }
+        self.startRecommend(view.conv, view.paper);
+        try {
+          recPanel.scrollIntoView({ block: "nearest" });
+        } catch {}
+      });
+      recAllBtn.addEventListener("click", () => {
+        if (!view.conv) return;
+        view.conv.rec.selected = new Set(view.conv.rec.items.map((x) => x.id));
+        view.conv.emit("rec");
+      });
+      recNoneBtn.addEventListener("click", () => {
+        if (!view.conv) return;
+        view.conv.rec.selected = new Set();
+        view.conv.emit("rec");
+      });
+      recRefreshBtn.addEventListener("click", () => {
+        if (view.conv && view.paper) self.startRecommend(view.conv, view.paper);
+      });
+      recRetryBtn.addEventListener("click", () => {
+        if (view.conv && view.paper) self.startRecommend(view.conv, view.paper);
+      });
+      recCancelBtn.addEventListener("click", () => {
+        if (view.conv) self.stopRecommend(view.conv);
+      });
+      recCloseBtn.addEventListener("click", () => {
+        if (!view.conv) return;
+        view.conv.rec.open = false;
+        view.conv.emit("rec");
+      });
+      recSaveBtn.addEventListener("click", () => {
+        if (!view.conv || !view.paper) return;
+        const targetConv = view.conv;
+        const chosen = targetConv.rec.items.filter((x) => targetConv.rec.selected.has(x.id));
+        if (!chosen.length) return;
+        view.openDrawer({
+          markdown: recommendedCardsToMarkdown(chosen),
+          label: recommendedCardsLabel(chosen),
+          afterSave: () => {
+            for (const c of chosen) {
+              targetConv.rec.savedIds.add(c.id);
+              targetConv.rec.selected.delete(c.id);
+            }
+            targetConv.emit("rec");
+          },
+        });
+      });
+
       pickBtn.addEventListener("click", () => view.setPickMode(!view.pickMode));
       pickAllBtn.addEventListener("click", () => view.pickWhere(() => true));
       pickRepliesBtn.addEventListener("click", () => view.pickWhere((m) => m.role === "assistant"));
@@ -3394,6 +3958,7 @@
         if (!this.paper) return;
         this.attach(self.getConversation(this.paper.paperKey, self.backend));
         this.renderMessages();
+        this.renderRecommend();
         this.renderControls();
         this.showToast("");
         if (this.conv) self.loadSession(this.conv);
@@ -3442,6 +4007,7 @@
       view.applyChatHeight();
       view.renderPaper();
       view.renderMessages();
+      view.renderRecommend();
       view.renderControls();
       return view;
     },
@@ -3453,6 +4019,8 @@
     _tallChatHeight: tallChatHeight,
     _expandedChatHeight: expandedChatHeight,
     _messagesToMarkdown: messagesToMarkdown,
+    _recommendedCardsToMarkdown: recommendedCardsToMarkdown,
+    _recommendedCardsLabel: recommendedCardsLabel,
     _isSavableMessage: isSavableMessage,
     _sortNoteTargets: sortNoteTargets,
     _renderMarkdownToNode: renderMarkdownToNode,

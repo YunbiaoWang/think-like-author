@@ -126,6 +126,29 @@ function fakeCli(kind) {
       return;
     }
 
+    if (scenario === 'recommend-json') {
+      await line(sessionLine(`${kind}-rec-session`));
+      const payload = {
+        items: [
+          {
+            category: '关键取舍',
+            title: '从对话提炼的核心取舍',
+            reason: `由 ${kind} 无工具提炼`,
+            markdown: `- 参数检查：\`${args.filter((a) => a !== prompt).join(' ')}\`\n- 保留出处（Table 2, p. 5）`,
+          },
+          {
+            category: '可迁移习惯',
+            title: '复盘后提炼可复用设计原则',
+            reason: '方便写进下一篇研究',
+            markdown: '每次先定义对照方案，再明确代价。',
+          },
+        ],
+      };
+      await line(textLine('```json\n' + JSON.stringify(payload) + '\n```'));
+      await line(endLine());
+      return;
+    }
+
     await line(sessionLine(`${kind}-session-1`));
     await line(textLine(JSON.stringify({ kind, args, cwd: process.cwd(), prompt })));
     await line(endLine());
@@ -823,4 +846,157 @@ test('without TLA_SKILL_DIR, a bridge laid out like the extracted runtime finds 
   assert.equal(health.skillFound, true);
   assert.equal(health.tokenFile, path.join(dataDir, '.bridge-token'));
   child.kill();
+});
+
+// ---------- /recommend-notes ----------
+
+function recommendNotes(bridge, body, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(JSON.stringify(body), 'utf8');
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: bridge.port,
+        path: '/recommend-notes',
+        method: 'POST',
+        headers: {
+          Host: `127.0.0.1:${bridge.port}`,
+          'X-TLA-Token': TOKEN,
+          'Content-Type': 'application/json',
+          'Content-Length': data.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode !== 200) return resolve({ status: res.statusCode, text, events: [] });
+          const events = [];
+          for (const block of text.split(/\r?\n\r?\n/)) {
+            if (!block.trim()) continue;
+            let event = 'message';
+            const lines = [];
+            for (const l of block.split(/\r?\n/)) {
+              if (l.startsWith('event:')) event = l.slice(6).trim();
+              else if (l.startsWith('data:')) lines.push(l.slice(5).trim());
+            }
+            if (lines.length) events.push({ event, data: JSON.parse(lines.join('\n')) });
+          }
+          resolve({ status: 200, text, events });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        req.destroy();
+        resolve({ aborted: true, events: [] });
+      });
+    }
+    req.end(data);
+  });
+}
+
+test('/recommend-notes enforces auth/Host/Origin and rejects empty conversations', async () => {
+  const bridge = await startBridge('rec-auth', 17475, installFakeClis(path.join(root, 'rec-auth', 'bin'), ['claude']));
+  const host = `127.0.0.1:${bridge.port}`;
+  const reqBody = JSON.stringify({ itemKey: 'P1', backend: 'claude', messages: [{ role: 'assistant', content: 'hi' }] });
+  assert.equal((await rawRequest(bridge, { method: 'POST', pathname: '/recommend-notes', headers: { Host: host }, body: reqBody })).status, 401);
+  assert.equal((await rawRequest(bridge, { method: 'POST', pathname: '/recommend-notes', headers: { Host: `evil.example:${bridge.port}`, 'X-TLA-Token': TOKEN }, body: reqBody })).status, 403);
+  assert.equal((await rawRequest(bridge, { method: 'POST', pathname: '/recommend-notes', headers: { Host: host, 'X-TLA-Token': TOKEN, Origin: 'https://evil.example' }, body: reqBody })).status, 403);
+
+  const emptyRes = await recommendNotes(bridge, { itemKey: 'EMPTY', backend: 'claude', messages: [{ role: 'user', content: 'only user' }] });
+  assert.equal(emptyRes.status, 400);
+  assert.match(emptyRes.text, /还没有可提炼/);
+  bridge.child.kill();
+});
+
+test('/recommend-notes distills cards across claude/agy/codex without tools or polluting sessions.json', async () => {
+  const bridge = await startBridge('rec-ok', 17476, installFakeClis(path.join(root, 'rec-ok', 'bin')));
+
+  // Establish a real saved chat session first so we can verify /recommend-notes never mutates it
+  const firstChat = doneOf(await chat(bridge, { itemKey: 'PAPER-R', backend: 'claude', message: '先拆解第一步 [[scenario:recommend-json]]', reset: true }));
+  assert.ok(firstChat);
+  const beforeSess = JSON.parse(
+    (await rawRequest(bridge, { pathname: '/session?itemKey=PAPER-R&backend=claude', headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN } })).text,
+  );
+  assert.equal(beforeSess.messages.length, 2);
+  assert.equal(beforeSess.sessionId, 'claude-rec-session');
+
+  // 1) Fallback to saved session when body.messages is omitted
+  const resClaude = await recommendNotes(bridge, { itemKey: 'PAPER-R', backend: 'claude', title: 'Test Paper' });
+  assert.equal(resClaude.status, 200);
+  const doneClaude = resClaude.events.find((e) => e.event === 'done')?.data;
+  assert.ok(doneClaude, resClaude.text);
+  assert.equal(doneClaude.fallback, false);
+  assert.equal(doneClaude.items.length, 2);
+  assert.equal(doneClaude.items[0].category, '关键取舍');
+  assert.doesNotMatch(doneClaude.items[0].markdown, /--allowedTools|--resume|--add-dir/, 'stateless tool-free claude call');
+
+  // Verify saved session is 100% untouched
+  const afterSess = JSON.parse(
+    (await rawRequest(bridge, { pathname: '/session?itemKey=PAPER-R&backend=claude', headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN } })).text,
+  );
+  assert.deepEqual(afterSess, beforeSess);
+
+  // 2) agy with a huge conversation trims transcript instead of failing argv limit
+  const hugeMessages = [
+    { role: 'user', content: '[[scenario:recommend-json]] 请总结' },
+    { role: 'assistant', content: '核心论点与数据。'.repeat(6000) },
+  ];
+  const resAgy = await recommendNotes(bridge, { itemKey: 'PAPER-AGY', backend: 'agy', title: 'Big Paper', messages: hugeMessages });
+  assert.equal(resAgy.status, 200);
+  const doneAgy = resAgy.events.find((e) => e.event === 'done')?.data;
+  assert.ok(doneAgy, resAgy.text);
+  assert.equal(doneAgy.items.length, 2);
+  assert.doesNotMatch(doneAgy.items[0].markdown, /--resume|--add-dir/);
+
+  // 3) codex with explicit messages
+  const resCodex = await recommendNotes(bridge, {
+    itemKey: 'PAPER-CX',
+    backend: 'codex',
+    messages: [{ role: 'assistant', content: '[[scenario:recommend-json]] 结论与硬伤' }],
+  });
+  assert.equal(resCodex.status, 200);
+  assert.equal(resCodex.events.find((e) => e.event === 'done')?.data.items.length, 2);
+
+  bridge.child.kill();
+});
+
+test('/recommend-notes blocks idle /shutdown with 409 while running, and client disconnect stops the CLI tree', async () => {
+  const bridge = await startBridge('rec-cancel', 17477, installFakeClis(path.join(root, 'rec-cancel', 'bin'), ['claude']));
+  const ctrl = new AbortController();
+  const pending = recommendNotes(
+    bridge,
+    {
+      itemKey: 'SLOW-REC',
+      backend: 'claude',
+      messages: [{ role: 'assistant', content: '[[scenario:slow]] [[tag:reccancel]]' }],
+    },
+    { signal: ctrl.signal },
+  );
+  const pids = await slowPids(bridge, 'reccancel');
+  assert.ok(pids, 'slow recommend run started');
+
+  const busy = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '{}',
+  });
+  assert.equal(busy.status, 409);
+
+  ctrl.abort();
+  await pending;
+  assert.ok(await waitFor(() => !alive(pids.pid) && !alive(pids.grandchild)), 'recommend CLI tree stopped on disconnect');
+
+  const ok = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '{}',
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(await exitOf(bridge), 0);
 });
