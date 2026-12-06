@@ -6,8 +6,13 @@
  * with SSE streaming and per-paper multi-turn session persistence.
  *
  * Access control: the server listens on 127.0.0.1 only, sends no CORS headers, validates the
- * Host header, and requires a per-start random token (written to bridge/.bridge-token) on every
- * endpoint except /health. Web pages cannot read that file, so they cannot drive the local CLIs.
+ * Host header, and requires a per-start random token (written to .bridge-token in the data folder)
+ * on every endpoint except /health. Web pages cannot read that file, so they cannot drive the
+ * local CLIs.
+ *
+ * Data folder: TLA_BRIDGE_DATA_DIR (the Zotero plugin points it at <profile>/think-like-author/data),
+ * otherwise this script's folder. Skill folder: TLA_SKILL_DIR, otherwise ../skill when present
+ * (the runtime extracted by the plugin), otherwise the skill repository two levels up.
  */
 
 import http from 'node:http';
@@ -31,11 +36,16 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.2.2';
+const VERSION = '0.4.0';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
-const SKILL_DIR = process.env.TLA_SKILL_DIR || path.resolve(__dirname, '..', '..');
+// The runtime the Zotero plugin extracts keeps the skill next to the bridge (runtime/skill);
+// a cloned skill repository has the bridge two levels below SKILL.md
+const BUNDLED_SKILL_DIR = path.resolve(__dirname, '..', 'skill');
+const SKILL_DIR =
+  process.env.TLA_SKILL_DIR ||
+  (fs.existsSync(path.join(BUNDLED_SKILL_DIR, 'SKILL.md')) ? BUNDLED_SKILL_DIR : path.resolve(__dirname, '..', '..'));
 const SKILL_MD = path.join(SKILL_DIR, 'SKILL.md');
 const DATA_DIR = process.env.TLA_BRIDGE_DATA_DIR || __dirname; // tests point this at a temp folder
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
@@ -643,11 +653,23 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === 'POST' && url.pathname === '/shutdown') {
-    sendJson(res, 200, { ok: true });
-    log('Shutdown requested');
-    for (const key of [...activeRuns.keys()]) cancelRun(key);
-    setTimeout(() => process.exit(0), 150);
-    return;
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+    // A plugin replacing this bridge after an update must not cut off a reply being written
+    if (activeRuns.size > 0 && body.force !== true) {
+      return sendJson(res, 409, {
+        ok: false,
+        error: '桥接正在生成回复，结束后才能关闭',
+        activeRuns: activeRuns.size,
+      });
+    }
+    log(`Shutdown requested${body.force === true ? ' (force)' : ''}`);
+    res.on('finish', () => gracefulExit(0));
+    return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid });
   }
 
   if (req.method === 'POST' && url.pathname === '/chat') {
@@ -858,12 +880,28 @@ process.on('uncaughtException', (err) => {
   console.error('[bridge] Uncaught exception:', err);
 });
 
-function cleanupAndExit() {
-  for (const key of [...activeRuns.keys()]) cancelRun(key);
-  process.exit(0);
+/** Delete the token file only while it still holds this bridge's token. */
+function removeTokenFile() {
+  try {
+    if (fs.readFileSync(TOKEN_FILE, 'utf8').trim() === TOKEN) fs.unlinkSync(TOKEN_FILE);
+  } catch {}
 }
-process.on('SIGINT', cleanupAndExit);
-process.on('SIGTERM', cleanupAndExit);
+
+let exiting = false;
+
+/** Stop the CLIs, close the listener, remove the token file, then exit. */
+function gracefulExit(code = 0) {
+  if (exiting) return;
+  exiting = true;
+  for (const key of [...activeRuns.keys()]) cancelRun(key);
+  removeTokenFile();
+  server.close(() => process.exit(code));
+  server.closeAllConnections?.();
+  setTimeout(() => process.exit(code), 1500).unref();
+}
+
+process.on('SIGINT', () => gracefulExit(0));
+process.on('SIGTERM', () => gracefulExit(0));
 
 server.listen(PORT, HOST, () => {
   try {

@@ -1,5 +1,5 @@
 /* global Zotero, Services, Components, ChromeUtils, IOUtils, PathUtils, fetch, TextDecoder,
-   setTimeout, clearTimeout, setInterval, clearInterval, APP_SHUTDOWN, ADDON_UNINSTALL */
+   TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval, APP_SHUTDOWN, ADDON_UNINSTALL */
 
 var chromeHandle = null;
 
@@ -24,6 +24,7 @@ async function startup({ id, version, rootURI }, reason) {
     PathUtils,
     fetch,
     TextDecoder,
+    TextEncoder: globalThis.TextEncoder,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -64,13 +65,24 @@ async function shutdown({ id, version, rootURI }, reason) {
   }
 }
 
-function uninstall(data, reason) {
+async function uninstall(data, reason) {
   if (reason !== ADDON_UNINSTALL) return;
   const prefix = "extensions.zotero.think-like-author.";
-  for (const key of ["bridgeUrl", "backend", "bridgeScript", "nodePath"]) {
+  for (const key of ["bridgeUrl", "backend", "bridgeScript", "nodePath", "chatHeight"]) {
     const full = prefix + key;
     if (Services.prefs.prefHasUserValue(full)) {
       Services.prefs.clearUserPref(full);
     }
+  }
+  // Remove the extracted bridge and skill and the bridge's access token. Saved conversations
+  // (data/sessions.json) stay, so reinstalling the plugin brings them back.
+  try {
+    const base = PathUtils.join(Services.dirsvc.get("ProfD", Components.interfaces.nsIFile).path, "think-like-author");
+    await Promise.allSettled([
+      IOUtils.remove(PathUtils.join(base, "runtime"), { recursive: true, ignoreAbsent: true }),
+      IOUtils.remove(PathUtils.join(base, "data", ".bridge-token"), { ignoreAbsent: true }),
+    ]);
+  } catch (e) {
+    Zotero.logError(e);
   }
 }

@@ -1,5 +1,5 @@
 /* global Zotero, Services, Components, ChromeUtils, IOUtils, PathUtils, fetch, TextDecoder,
-   setTimeout, clearTimeout, setInterval, clearInterval, pluginID, pluginVersion */
+   TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval, pluginID, pluginVersion */
 
 (function () {
   "use strict";
@@ -15,6 +15,10 @@
   const HEALTH_TIMEOUT_MS = 2500;
   const HEALTH_CACHE_MS = 4000;
   const BRIDGE_START_TIMEOUT_MS = 15000;
+  const NOTE_TAG = "think-like-author";
+  const DEFAULT_CHAT_HEIGHT = 380;
+  const MIN_CHAT_HEIGHT = 160;
+  const MAX_CHAT_HEIGHT = 900;
 
   const BACKENDS = [
     ["claude", "Claude Code"],
@@ -46,6 +50,84 @@
     }
   }
 
+  function getIntPref(name, fallback) {
+    try {
+      return Services.prefs.getIntPref(PREF_PREFIX + name, fallback);
+    } catch {
+      return fallback;
+    }
+  }
+
+  function setIntPref(name, value) {
+    try {
+      Services.prefs.setIntPref(PREF_PREFIX + name, value);
+    } catch (e) {
+      Zotero.logError(e);
+    }
+  }
+
+  function clearPref(name) {
+    try {
+      Services.prefs.clearUserPref(PREF_PREFIX + name);
+    } catch (e) {
+      Zotero.logError(e);
+    }
+  }
+
+  // ---------- Chat area height ----------
+
+  /** Height the chat area may take: 160 px up to 78% of the window, never above 900 px. */
+  function clampChatHeight(value, winHeight) {
+    const n = Number(value);
+    const height = value === null || value === "" || !Number.isFinite(n) ? DEFAULT_CHAT_HEIGHT : Math.round(n);
+    const wh = Number(winHeight);
+    let max = MAX_CHAT_HEIGHT;
+    if (Number.isFinite(wh) && wh > 0) max = Math.min(MAX_CHAT_HEIGHT, Math.round(wh * 0.78));
+    max = Math.max(MIN_CHAT_HEIGHT, max);
+    return Math.min(max, Math.max(MIN_CHAT_HEIGHT, height));
+  }
+
+  /** Height of the tall reading mode for a window of the given height. */
+  function tallChatHeight(winHeight) {
+    const wh = Number(winHeight);
+    const tall = Number.isFinite(wh) && wh > 0 ? Math.min(760, Math.round(wh * 0.65)) : 760;
+    return Math.max(MIN_CHAT_HEIGHT, tall);
+  }
+
+  /** Height shown while the tall mode is on. A saved height that already reaches it goes to the limit. */
+  function expandedChatHeight(savedHeight, winHeight) {
+    const tall = tallChatHeight(winHeight);
+    return savedHeight < tall ? tall : clampChatHeight(MAX_CHAT_HEIGHT, winHeight);
+  }
+
+  // ---------- Messages that can go into a note ----------
+
+  function isSavableMessage(m) {
+    return Boolean(m && !m.error && !m.failed && !m.live && String(m.content ?? "").trim());
+  }
+
+  /** Markdown for a set of messages: questions become one-line quotes, replies stay as written. */
+  function messagesToMarkdown(messages) {
+    return (messages || [])
+      .filter(isSavableMessage)
+      .map((m) => {
+        const text = String(m.content).trim();
+        return m.role === "user" ? `> **问：** ${text.replace(/\s*\n+\s*/g, " ")}` : text;
+      })
+      .join("\n\n---\n\n");
+  }
+
+  /** Notes offered as append targets: this plugin's notes first, most recently modified first. */
+  function sortNoteTargets(list) {
+    return [...list].sort(
+      (a, b) =>
+        Number(Boolean(b.tagged)) - Number(Boolean(a.tagged)) ||
+        String(b.dateModified || "").localeCompare(String(a.dateModified || "")) ||
+        // Zotero stores times to the second: of two notes saved in the same second, the newer item wins
+        (Number(b.id) || 0) - (Number(a.id) || 0)
+    );
+  }
+
   function debug(msg) {
     Zotero.debug(`[ThinkLikeAuthor] ${msg}`);
   }
@@ -59,6 +141,151 @@
       if (diff) return diff;
     }
     return 0;
+  }
+
+  // ---------- Bundled runtime: the bridge and the skill shipped inside the .xpi ----------
+
+  const RUNTIME_MANIFEST = "runtime-manifest.json";
+  const RUNTIME_REQUIRED = ["bridge/server.mjs", "skill/SKILL.md"];
+  // Path segments start with a letter, digit, "_" or "-": no ".", "..", dotfiles or absolute paths
+  const RUNTIME_SEGMENT_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/;
+
+  /** Parse runtime-manifest.json. Throws unless it lists safe bridge/ and skill/ paths with SHA-256 hashes. */
+  function parseRuntimeManifest(text) {
+    const m = JSON.parse(String(text ?? "").replace(/^﻿/, ""));
+    if (!m || typeof m !== "object" || typeof m.version !== "string" || !m.version || !Array.isArray(m.files)) {
+      throw new Error("运行时清单格式不对");
+    }
+    const seen = new Set();
+    for (const f of m.files) {
+      const parts = typeof f?.path === "string" ? f.path.split("/") : [];
+      if (parts.length < 2 || !["bridge", "skill"].includes(parts[0]) || !parts.every((p) => RUNTIME_SEGMENT_RE.test(p))) {
+        throw new Error(`运行时清单里有不允许的路径：${String(f?.path).slice(0, 80)}`);
+      }
+      if (typeof f.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(f.sha256)) throw new Error(`运行时清单缺少 ${f.path} 的 SHA-256`);
+      if (seen.has(f.path)) throw new Error(`运行时清单重复列出 ${f.path}`);
+      seen.add(f.path);
+    }
+    for (const required of RUNTIME_REQUIRED) {
+      if (!seen.has(required)) throw new Error(`运行时清单缺少 ${required}`);
+    }
+    return m;
+  }
+
+  /** Same version and the same file list with the same hashes. */
+  function sameRuntime(a, b) {
+    if (!a || !b || a.version !== b.version || a.files.length !== b.files.length) return false;
+    const hashes = new Map(a.files.map((f) => [f.path, f.sha256]));
+    return b.files.every((f) => hashes.get(f.path) === f.sha256);
+  }
+
+  const pathKey = (p) => String(p ?? "").replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
+
+  /**
+   * Bring the extracted runtime in line with the bundled manifest. An installed copy is kept only
+   * when its manifest matches and every file on disk still has the listed hash. Otherwise each
+   * file is checked against the manifest and written (atomically), files an earlier version
+   * shipped are removed, and the manifest is written last, so an interrupted extraction is
+   * detected and redone the next time.
+   *
+   * io: { readText(path) -> string | null, writeText(path, text), remove(path), listFiles(dir) -> paths, join(...parts) }
+   * Returns { extracted, manifest }.
+   */
+  async function syncRuntime({ manifestText, readBundled, runtimeDir, io, sha256Hex }) {
+    const manifest = parseRuntimeManifest(manifestText);
+    const target = (rel) => io.join(runtimeDir, ...rel.split("/"));
+    const manifestFile = io.join(runtimeDir, RUNTIME_MANIFEST);
+
+    let installed = null;
+    try {
+      const text = await io.readText(manifestFile);
+      if (text) installed = parseRuntimeManifest(text);
+    } catch {}
+    if (installed && sameRuntime(manifest, installed)) {
+      let intact = true;
+      for (const f of manifest.files) {
+        let text = null;
+        try {
+          text = await io.readText(target(f.path));
+        } catch {}
+        if (text === null || sha256Hex(text) !== f.sha256) {
+          intact = false;
+          break;
+        }
+      }
+      if (intact) return { extracted: false, manifest };
+    }
+
+    await io.remove(manifestFile);
+    for (const f of manifest.files) {
+      const text = await readBundled(f.path);
+      if (typeof text !== "string" || sha256Hex(text) !== f.sha256) {
+        throw new Error(`插件包里的 ${f.path} 与运行时清单的 SHA-256 不符`);
+      }
+      await io.writeText(target(f.path), text);
+    }
+    const keep = new Set(manifest.files.map((f) => pathKey(target(f.path))));
+    for (const top of ["bridge", "skill"]) {
+      for (const file of await io.listFiles(io.join(runtimeDir, top))) {
+        if (!keep.has(pathKey(file))) await io.remove(file);
+      }
+    }
+    await io.writeText(manifestFile, manifestText);
+    return { extracted: true, manifest };
+  }
+
+  /** True for the text of a sessions.json that holds at least one conversation. */
+  function hasSavedSessions(text) {
+    try {
+      const v = JSON.parse(String(text ?? "").replace(/^﻿/, ""));
+      return Boolean(v) && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Copy conversations saved by a bridge in a cloned skill folder into the plugin's data folder,
+   * once: only while the data folder has no sessions.json. The original file is only read.
+   * Returns the file copied from, or null.
+   */
+  async function migrateLegacySessions({ dataFile, legacyFiles, io }) {
+    if ((await io.readText(dataFile)) !== null) return null;
+    for (const file of legacyFiles) {
+      let text = null;
+      try {
+        text = await io.readText(file);
+      } catch {}
+      if (text !== null && hasSavedSessions(text)) {
+        await io.writeText(dataFile, text);
+        return file;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Token files to try, in order. Only files the plugin knows are read; the path a bridge reports
+   * merely moves a known file to the front, so whatever holds the port cannot make the plugin
+   * read (and send) an arbitrary file.
+   */
+  function orderTokenFiles(known, reported) {
+    const hit = reported ? known.find((k) => pathKey(k) === pathKey(reported)) : null;
+    return hit ? [hit, ...known.filter((k) => k !== hit)] : [...known];
+  }
+
+  /** A bridge speaks the plugin's protocol and, for the bundled runtime, is the plugin's version. */
+  function bridgeIsCurrent(health, { version, strictVersion }) {
+    if (!health || (health.protocol || 1) !== BRIDGE_PROTOCOL) return false;
+    return !strictVersion || !version || health.version === version;
+  }
+
+  function utf8Bytes(text) {
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(text);
+    const bin = unescape(encodeURIComponent(text));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
   }
 
   function el(doc, tag, className, text) {
@@ -415,9 +642,8 @@
     return `<${block.type}${start}>${items}</${block.type}>`;
   }
 
-  function markdownToNoteHtml(mdText, noteTitle) {
+  function markdownToHtmlParts(mdText) {
     const parts = [];
-    if (noteTitle) parts.push(`<h1>${escapeHtml(noteTitle)}</h1>`);
     for (const block of parseBlocks(mdText)) {
       if (block.type === "code") {
         parts.push(`<pre>${escapeHtml(block.text)}</pre>`);
@@ -440,7 +666,67 @@
         parts.push(`<p>${linesToHtml(block.lines)}</p>`);
       }
     }
+    return parts;
+  }
+
+  function markdownToNoteHtml(mdText, noteTitle) {
+    const parts = markdownToHtmlParts(mdText);
+    if (noteTitle) parts.unshift(`<h1>${escapeHtml(noteTitle)}</h1>`);
     return `<div data-schema-version="9">${parts.join("\n")}</div>`;
+  }
+
+  const RE_NOTE_ROOT_OPEN = /^\s*<div\b[^>]*\bdata-schema-version\s*=\s*["'][^"']*["'][^>]*>/i;
+
+  /**
+   * Where the root <div data-schema-version> of a note opens and closes, or null when the note
+   * is not exactly one such element (older notes are bare HTML).
+   */
+  function findNoteRoot(html) {
+    const open = RE_NOTE_ROOT_OPEN.exec(html);
+    if (!open) return null;
+    const tagRe = /<div\b[^>]*>|<\/div\s*>/gi;
+    tagRe.lastIndex = open[0].length;
+    let depth = 1;
+    let m;
+    while ((m = tagRe.exec(html)) !== null) {
+      if (m[0][1] !== "/") {
+        if (!m[0].endsWith("/>")) depth++;
+        continue;
+      }
+      if (--depth > 0) continue;
+      // The root has to close at the very end of the note
+      if (html.slice(m.index + m[0].length).trim()) return null;
+      return { innerStart: open[0].length, innerEnd: m.index };
+    }
+    return null;
+  }
+
+  function hasVisibleContent(html) {
+    return /<(?:img|hr|table|iframe|object)\b/i.test(html) || Boolean(html.replace(/<[^>]*>/g, "").replace(/&nbsp;|&#160;/gi, " ").trim());
+  }
+
+  /**
+   * Note HTML with a Markdown block added at the end: a rule, an optional <h2>, then the
+   * converted text. The block goes inside the note's existing root element, whose markup and
+   * schema version stay as they are. A note with nothing in it receives the block alone.
+   */
+  function appendMarkdownToNoteHtml(existingHtml, markdown, sectionHeading) {
+    const existing = String(existingHtml ?? "");
+    const heading = String(sectionHeading ?? "").trim();
+    const parts = markdownToHtmlParts(markdown);
+    if (heading) parts.unshift(`<h2>${escapeHtml(heading)}</h2>`);
+    const block = parts.join("\n");
+
+    const root = findNoteRoot(existing);
+    if (root) {
+      const inner = existing.slice(root.innerStart, root.innerEnd);
+      if (!hasVisibleContent(inner)) {
+        return existing.slice(0, root.innerStart) + block + existing.slice(root.innerEnd);
+      }
+      return `${existing.slice(0, root.innerEnd).replace(/\s+$/, "")}\n<hr/>\n${block}${existing.slice(root.innerEnd)}`;
+    }
+    if (!hasVisibleContent(existing)) return `<div data-schema-version="9">${block}</div>`;
+    return `${existing.replace(/\s+$/, "")}\n<hr/>\n${block}`;
   }
 
   // ---------- Where Node.js may be installed ----------
@@ -550,7 +836,7 @@
   gap: 6px;
   flex-wrap: wrap;
 }
-.tla-select, .tla-btn, .tla-textarea {
+.tla-select, .tla-btn, .tla-textarea, .tla-input {
   appearance: none;
   -moz-appearance: none;
   font: inherit;
@@ -593,7 +879,7 @@
 .tla-btn:hover:not(:disabled) { background: var(--tla-soft); }
 .tla-btn:active:not(:disabled) { background: var(--fill-quarternary, rgba(128,128,128,0.2)); }
 .tla-btn:disabled { opacity: 0.5; }
-.tla-btn:focus-visible, .tla-select:focus-visible, .tla-textarea:focus-visible {
+.tla-btn:focus-visible, .tla-select:focus-visible, .tla-textarea:focus-visible, .tla-input:focus-visible {
   outline: 2px solid var(--color-focus-search, var(--tla-accent));
   outline-offset: 0;
 }
@@ -605,6 +891,14 @@
 }
 .tla-btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
 .tla-btn-sm { font-size: 0.85em; min-height: 20px; padding: 1px 7px; }
+.tla-btn-on, .tla-btn-on:hover:not(:disabled) {
+  border-color: var(--tla-accent);
+  background: color-mix(in srgb, var(--tla-accent) 14%, transparent);
+}
+.tla-btn-accent:not(:disabled) {
+  border-color: var(--tla-accent);
+  color: var(--tla-accent);
+}
 .tla-paper {
   font-size: 0.9em;
   padding: 6px 8px;
@@ -624,12 +918,99 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  height: 380px;
   min-height: 96px;
-  max-height: min(40vh, 420px);
+  max-height: 78vh;
   overflow-y: auto;
   padding: 2px;
   scrollbar-width: thin;
 }
+.tla-chat > * { flex: 0 0 auto; }
+.tla-chat.tla-chat-empty { height: auto !important; }
+.tla-resizer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
+  margin: -6px 0 -5px 0;
+  border-radius: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  -moz-user-select: none;
+  user-select: none;
+}
+.tla-resizer::before {
+  content: "";
+  width: 34px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--fill-tertiary, rgba(128,128,128,0.4));
+  transition: background-color 0.12s, width 0.12s;
+}
+.tla-resizer:hover, .tla-resizer.dragging { background: var(--tla-soft); }
+.tla-resizer:hover::before, .tla-resizer.dragging::before, .tla-resizer:focus-visible::before {
+  width: 48px;
+  background: var(--tla-accent);
+}
+.tla-resizer:focus-visible { outline: none; }
+.tla-root.tla-resizing, .tla-root.tla-resizing * {
+  cursor: ns-resize !important;
+  -moz-user-select: none !important;
+  user-select: none !important;
+}
+.tla-msg.tla-pickable { display: flex; align-items: flex-start; gap: 8px; }
+.tla-msg-main { flex: 1 1 auto; min-width: 0; }
+.tla-pick {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 3px 0 0 0;
+  accent-color: var(--tla-accent);
+}
+.tla-msg.picked { border-color: var(--tla-accent); }
+.tla-pickbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding: 5px 6px;
+  border-radius: 6px;
+  background: var(--tla-soft);
+}
+.tla-spacer { flex: 1 1 auto; }
+.tla-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--tla-border);
+  background: var(--tla-soft);
+}
+.tla-drawer-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.tla-drawer-title { font-weight: 600; font-size: 0.95em; white-space: nowrap; }
+.tla-drawer-src, .tla-drawer-paper {
+  min-width: 0;
+  font-size: 0.85em;
+  color: var(--tla-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tla-drawer .tla-select-wrap { display: flex; min-width: 0; }
+.tla-drawer .tla-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.tla-input {
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--tla-border);
+  background: var(--tla-surface);
+}
+.tla-drawer-text { min-height: 110px; max-height: 320px; font-size: 0.92em; }
+.tla-drawer-err { font-size: 0.9em; color: var(--accent-red, #db2c3a); overflow-wrap: anywhere; }
+.tla-drawer-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .tla-empty {
   padding: 10px;
   border-radius: 6px;
@@ -724,6 +1105,8 @@
   gap: 6px;
   flex-wrap: wrap;
 }
+.tla-save-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.tla-footer > .tla-controls { margin-inline-start: auto; }
 .tla-toast { font-size: 0.9em; min-height: 1.4em; color: var(--accent-green, #2ea8e5); overflow-wrap: anywhere; }
 .tla-toast.err { color: var(--accent-red, #db2c3a); }
 [hidden].tla-btn, .tla-root [hidden] { display: none !important; }
@@ -781,6 +1164,9 @@
     version: pluginVersion || "",
     sectionID: null,
     menuID: null,
+    rootURI: "",
+    runtimeReady: null, // promise of the bundled runtime's manifest (null when the package has none)
+    bundledRuntime: undefined, // that manifest once known; null for a package without a runtime
     bridgeProc: null,
     bridgeLogTail: "",
     bridgeStarting: null,
@@ -792,6 +1178,7 @@
     views: new Map(), // section body element -> view
     conversations: new Map(), // `${paperKey}::${backend}` -> Conversation
     shuttingDown: false,
+    chatExpanded: false, // tall reading mode, shared by every pane until Zotero restarts
 
     get bridgeUrl() {
       return (getPref("bridgeUrl", DEFAULT_BRIDGE_URL) || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
@@ -812,10 +1199,35 @@
       setPref("backend", val);
     },
 
+    /** The height the user chose for the chat area. */
+    get chatHeight() {
+      return getIntPref("chatHeight", DEFAULT_CHAT_HEIGHT);
+    },
+
+    /** Store a chat height chosen by the user, leave the tall mode, and resize every pane. */
+    setChatHeight(height) {
+      const value = Math.round(Number(height)) || DEFAULT_CHAT_HEIGHT;
+      if (value === DEFAULT_CHAT_HEIGHT) clearPref("chatHeight");
+      else setIntPref("chatHeight", value);
+      this.chatExpanded = false;
+      this.syncChatHeight();
+    },
+
+    /** Switch the tall reading mode on or off. The stored height is left alone. */
+    toggleChatExpanded() {
+      this.chatExpanded = !this.chatExpanded;
+      this.syncChatHeight();
+    },
+
+    syncChatHeight() {
+      for (const view of this.views.values()) view.applyChatHeight();
+    },
+
     // ---------- Lifecycle ----------
 
-    async startup({ id }) {
+    async startup({ id, rootURI } = {}) {
       if (id) this.pluginID = id;
+      if (rootURI) this.rootURI = rootURI;
       this.shuttingDown = false;
       for (const win of Zotero.getMainWindows()) {
         this.injectFTL(win);
@@ -824,6 +1236,22 @@
       this.registerMenus();
       this.registerNotifier();
       debug(`Plugin ${this.version} started`);
+      // Extract the bundled bridge and skill, and replace a bridge left over from another version
+      this.ensureBundledRuntime()
+        .then(() => this._replaceStaleBridge())
+        .catch((e) => debug(`Bundled runtime not ready: ${e?.message || e}`));
+    },
+
+    /** A bridge from another version already holds the port (e.g. after an update): swap it now. */
+    async _replaceStaleBridge() {
+      if (this.shuttingDown) return;
+      const health = await this.refreshBridge(true);
+      if (!health || this.isBridgeCurrent(health) || this.shuttingDown) return;
+      try {
+        await this.ensureBridgeRunning();
+      } catch (e) {
+        debug(`Could not replace bridge v${health.version}: ${e?.message || e}`);
+      }
     },
 
     async onMainWindowLoad(win) {
@@ -869,6 +1297,7 @@
       }
       this.views.clear();
       this.conversations.clear();
+      this.chatExpanded = false;
 
       for (const win of Zotero.getMainWindows()) {
         try {
@@ -887,7 +1316,8 @@
       if (proc) {
         this.bridgeProc = null;
         try {
-          await Promise.race([this.api("/shutdown", { method: "POST", body: {} }), delay(800)]);
+          // The plugin is going away and its own streams were just stopped: no need to wait
+          await Promise.race([this.api("/shutdown", { method: "POST", body: { force: true } }), delay(800)]);
         } catch {}
         try {
           await proc.kill(500);
@@ -961,8 +1391,8 @@
         if (!health) {
           this.bridgeToken = null;
           this.setBridgeState("down", "本地桥接未启动（首次提问时会自动启动）", null);
-        } else if ((health.protocol || 1) !== BRIDGE_PROTOCOL) {
-          this.setBridgeState("stale", `检测到旧版桥接 v${health.version || "?"}，提问时会自动更新`, health);
+        } else if (!this.isBridgeCurrent(health)) {
+          this.setBridgeState("stale", `检测到其他版本的桥接 v${health.version || "?"}，提问时会自动更新`, health);
         } else {
           this.setBridgeState("ok", "桥接就绪", health);
         }
@@ -982,15 +1412,39 @@
       }
     },
 
+    /**
+     * Find the token of the bridge on the port. Only the token files the plugin knows are read
+     * (see knownTokenFiles); each candidate is checked with an authenticated request.
+     */
     async _loadToken(health) {
-      const file = health?.tokenFile;
-      if (!file) throw new Error("桥接没有提供访问令牌文件，请更新 bridge/server.mjs。");
-      // Whatever answers on the port names this file; only ever read a bridge token file
-      if (PathUtils.filename(file) !== ".bridge-token") {
-        throw new Error(`端口上的服务给出的令牌文件不是 .bridge-token：${file}`);
+      const { fetchFn, AbortCtl } = this._fetchEnv();
+      for (const file of orderTokenFiles(this.knownTokenFiles(), health?.tokenFile)) {
+        let token = "";
+        try {
+          if (await IOUtils.exists(file)) token = (await IOUtils.readUTF8(file)).trim();
+        } catch {}
+        if (!token) continue;
+        const ctrl = AbortCtl ? new AbortCtl() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), HEALTH_TIMEOUT_MS) : null;
+        try {
+          const res = await fetchFn(`${this.bridgeUrl}/session?itemKey=__tla_token_check__`, {
+            headers: { "X-TLA-Token": token },
+            signal: ctrl?.signal,
+            cache: "no-store",
+          });
+          if (res.ok) {
+            this.bridgeToken = token;
+            return token;
+          }
+        } catch {}
+        finally {
+          if (timer) clearTimeout(timer);
+        }
       }
-      this.bridgeToken = (await IOUtils.readUTF8(file)).trim();
-      return this.bridgeToken;
+      throw Object.assign(
+        new Error("找不到端口上这个桥接的访问令牌。插件只读取自己数据目录和 think-like-author skill 目录里的 .bridge-token。"),
+        { code: "no-token" }
+      );
     },
 
     /** Authenticated request to the bridge. Re-reads the token once if the bridge restarted. */
@@ -1021,26 +1475,201 @@
       return res;
     },
 
-    // ---------- Bridge: auto-start ----------
+    // ---------- Bridge: bundled runtime and data folders ----------
 
-    async findBridgeScript() {
-      const configured = getPref("bridgeScript", "").trim();
-      const homeDir = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
-      const rel = ["skills", "think-like-author", "zotero-plugin", "bridge", "server.mjs"];
-      const candidates = [
-        configured,
-        PathUtils.join(homeDir, ".agents", ...rel),
-        PathUtils.join(homeDir, ".claude", ...rel),
-        PathUtils.join(homeDir, ".codex", ...rel),
-      ].filter(Boolean);
+    /**
+     * <profile>/think-like-author: the local Zotero profile, not the Zotero data directory, which
+     * users often sync between machines.
+     */
+    get profileBaseDir() {
+      return PathUtils.join(Services.dirsvc.get("ProfD", Components.interfaces.nsIFile).path, "think-like-author");
+    },
 
-      for (const p of candidates) {
+    /** Extracted bridge/ and skill/ (replaced on every plugin update). */
+    get runtimeDir() {
+      return PathUtils.join(this.profileBaseDir, "runtime");
+    },
+
+    /** sessions.json and .bridge-token of the bundled bridge (kept across updates). */
+    get dataDir() {
+      return PathUtils.join(this.profileBaseDir, "data");
+    },
+
+    configuredScript() {
+      return getPref("bridgeScript", "").trim();
+    },
+
+    /** bridge/ folders of think-like-author skills cloned under ~/.agents, ~/.claude or ~/.codex. */
+    legacyBridgeDirs() {
+      let home = "";
+      try {
+        home = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
+      } catch {}
+      if (!home) return [];
+      return [".agents", ".claude", ".codex"].map((d) =>
+        PathUtils.join(home, d, "skills", "think-like-author", "zotero-plugin", "bridge")
+      );
+    },
+
+    /** The only .bridge-token files the plugin ever reads. */
+    knownTokenFiles() {
+      const files = [];
+      const configured = this.configuredScript();
+      if (configured) files.push(PathUtils.join(PathUtils.parent(configured), ".bridge-token"));
+      files.push(PathUtils.join(this.dataDir, ".bridge-token"));
+      for (const dir of this.legacyBridgeDirs()) files.push(PathUtils.join(dir, ".bridge-token"));
+      return files;
+    },
+
+    /** Version check applies to the bundled runtime only; a bridgeScript of the user's choice is trusted. */
+    isBridgeCurrent(health) {
+      return bridgeIsCurrent(health, {
+        version: this.version,
+        strictVersion: !this.configuredScript() && Boolean(this.bundledRuntime),
+      });
+    },
+
+    _io() {
+      const listFiles = async (dir) => {
+        if (!(await IOUtils.exists(dir))) return [];
+        const out = [];
+        for (const child of await IOUtils.getChildren(dir)) {
+          const info = await IOUtils.stat(child);
+          if (info.type === "directory") out.push(...(await listFiles(child)));
+          else out.push(child);
+        }
+        return out;
+      };
+      return {
+        readText: async (p) => ((await IOUtils.exists(p)) ? IOUtils.readUTF8(p) : null),
+        writeText: async (p, text) => {
+          await IOUtils.makeDirectory(PathUtils.parent(p), { createAncestors: true, ignoreExisting: true });
+          await IOUtils.writeUTF8(p, text, { tmpPath: `${p}.tmp` });
+        },
+        remove: (p) => IOUtils.remove(p, { ignoreAbsent: true, recursive: true }),
+        listFiles,
+        join: (...parts) => PathUtils.join(...parts),
+      };
+    },
+
+    _sha256Hex(text) {
+      const bytes = Array.from(utf8Bytes(text));
+      const hash = Components.classes["@mozilla.org/security/hash;1"].createInstance(Components.interfaces.nsICryptoHash);
+      hash.init(hash.SHA256);
+      hash.update(bytes, bytes.length);
+      const bin = hash.finish(false);
+      let hex = "";
+      for (let i = 0; i < bin.length; i++) hex += bin.charCodeAt(i).toString(16).padStart(2, "0");
+      return hex;
+    },
+
+    /** Extract the runtime once per plugin session. Resolves to its manifest, or null without one. */
+    ensureBundledRuntime() {
+      if (!this.runtimeReady) {
+        this.runtimeReady = this._syncBundledRuntime().catch((e) => {
+          this.runtimeReady = null;
+          throw e;
+        });
+      }
+      return this.runtimeReady;
+    },
+
+    async _syncBundledRuntime() {
+      let manifestText = null;
+      if (this.rootURI) {
         try {
-          if (await IOUtils.exists(p)) return p;
+          manifestText = await Zotero.File.getResourceAsync(this.rootURI + RUNTIME_MANIFEST);
         } catch {}
+      }
+      if (!manifestText) {
+        // Loaded from the source folder (addon/), which has no runtime: fall back to a cloned skill
+        debug("No bundled runtime in the plugin package");
+        this.bundledRuntime = null;
+        return null;
+      }
+      const { extracted, manifest } = await syncRuntime({
+        manifestText,
+        readBundled: (rel) => Zotero.File.getResourceAsync(this.rootURI + rel),
+        runtimeDir: this.runtimeDir,
+        io: this._io(),
+        sha256Hex: (text) => this._sha256Hex(text),
+      });
+      this.bundledRuntime = manifest;
+      debug(
+        extracted
+          ? `Extracted bridge and skill ${manifest.version} to ${this.runtimeDir}`
+          : `Bridge and skill ${manifest.version} already in ${this.runtimeDir}`
+      );
+      return manifest;
+    },
+
+    /**
+     * Which bridge to start. In order: the bridgeScript setting (its own folder holds the data,
+     * as before); the runtime bundled in the plugin, with data under the profile; and, for a
+     * plugin package without a runtime, a skill cloned under ~/.agents, ~/.claude or ~/.codex.
+     */
+    async resolveBridgeLaunch() {
+      const configured = this.configuredScript();
+      if (configured) {
+        if (!(await IOUtils.exists(configured))) throw new Error(`配置项 bridgeScript 指向的文件不存在：${configured}`);
+        const dir = PathUtils.parent(configured);
+        return { kind: "configured", script: configured, workdir: dir, dataDir: dir, environment: {} };
+      }
+
+      const manifest = await this.ensureBundledRuntime();
+      if (manifest) {
+        const dataDir = this.dataDir;
+        await IOUtils.makeDirectory(dataDir, { createAncestors: true, ignoreExisting: true });
+        const from = await migrateLegacySessions({
+          dataFile: PathUtils.join(dataDir, "sessions.json"),
+          legacyFiles: this.legacyBridgeDirs().map((d) => PathUtils.join(d, "sessions.json")),
+          io: this._io(),
+        });
+        if (from) debug(`Copied saved conversations from ${from}`);
+        return {
+          kind: "bundled",
+          script: PathUtils.join(this.runtimeDir, "bridge", "server.mjs"),
+          // Not the runtime folder: Windows cannot replace or delete a process's working directory
+          workdir: dataDir,
+          dataDir,
+          environment: { TLA_BRIDGE_DATA_DIR: dataDir, TLA_SKILL_DIR: PathUtils.join(this.runtimeDir, "skill") },
+        };
+      }
+
+      for (const dir of this.legacyBridgeDirs()) {
+        const script = PathUtils.join(dir, "server.mjs");
+        if (await IOUtils.exists(script)) return { kind: "legacy", script, workdir: dir, dataDir: dir, environment: {} };
       }
       return null;
     },
+
+    /** sessions.json to show history from while no bridge runs (before the first start: the one it will copy). */
+    async savedSessionsFile() {
+      const configured = this.configuredScript();
+      if (configured) return PathUtils.join(PathUtils.parent(configured), "sessions.json");
+      if (this.bundledRuntime === undefined) {
+        try {
+          await this.ensureBundledRuntime();
+        } catch {}
+      }
+      if (this.bundledRuntime !== null) {
+        const file = PathUtils.join(this.dataDir, "sessions.json");
+        if (await IOUtils.exists(file)) return file;
+        for (const dir of this.legacyBridgeDirs()) {
+          const legacy = PathUtils.join(dir, "sessions.json");
+          try {
+            if ((await IOUtils.exists(legacy)) && hasSavedSessions(await IOUtils.readUTF8(legacy))) return legacy;
+          } catch {}
+        }
+        return file;
+      }
+      for (const dir of this.legacyBridgeDirs()) {
+        if (await IOUtils.exists(PathUtils.join(dir, "server.mjs"))) return PathUtils.join(dir, "sessions.json");
+      }
+      return null;
+    },
+
+    // ---------- Bridge: auto-start ----------
 
     async findNode(Subprocess) {
       const exists = async (p) => {
@@ -1097,37 +1726,85 @@
       return false;
     },
 
-    /** Make sure a bridge with the expected protocol is listening; start or replace it when needed. */
+    /**
+     * Ask the bridge on the port to exit (and stop the one this plugin started), then wait for
+     * the port to come free. Returns "stopped", "busy" (a reply is being written), "unsupported"
+     * (no /shutdown), "no-token", or "failed".
+     */
+    async _stopBridgeOnPort(health) {
+      let outcome = "failed";
+      try {
+        const token = await this._loadToken(health);
+        const { fetchFn, AbortCtl } = this._fetchEnv();
+        const ctrl = AbortCtl ? new AbortCtl() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), HEALTH_TIMEOUT_MS) : null;
+        try {
+          const res = await fetchFn(`${this.bridgeUrl}/shutdown`, {
+            method: "POST",
+            headers: { "X-TLA-Token": token, "Content-Type": "application/json" },
+            body: "{}",
+            signal: ctrl?.signal,
+            cache: "no-store",
+          });
+          outcome = res.ok ? "stopped" : res.status === 409 ? "busy" : res.status === 404 ? "unsupported" : "failed";
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (e) {
+        outcome = e?.code === "no-token" ? "no-token" : "failed";
+      }
+      if (this.bridgeProc) {
+        try {
+          await this.bridgeProc.kill(500);
+        } catch {}
+        this.bridgeProc = null;
+        if (outcome !== "busy") outcome = "stopped";
+      }
+      if (outcome === "stopped" && !(await this._waitForPortFree(5000))) outcome = "failed";
+      return outcome;
+    },
+
+    _staleBridgeMessage(health, outcome) {
+      const who = `端口 ${this.bridgePort || "17420"} 上运行着另一个版本的桥接 v${health.version || "?"}（进程 ${health.pid || "?"}）`;
+      if (outcome === "busy") return `${who}，它正在生成一轮回复，暂时不能替换。等那一轮结束后再提问即可。`;
+      return `${who}，插件无法自动关闭它。请关闭旧的 start-bridge 窗口，或重启 Zotero 后再提问。从 0.3.0 及更早的版本升级时只需这样做一次，之后插件更新会自动切换桥接。`;
+    },
+
+    /**
+     * Make sure a current bridge is listening: start one, or replace a bridge of another version
+     * (an update installed while Zotero runs) through its authenticated /shutdown.
+     */
     async ensureBridgeRunning() {
+      try {
+        await this.ensureBundledRuntime();
+      } catch (e) {
+        debug(`Bundled runtime not ready: ${e?.message || e}`);
+      }
       let health = await this.refreshBridge(true);
-      if (health && (health.protocol || 1) === BRIDGE_PROTOCOL) return health;
+      if (this.isBridgeCurrent(health)) return health;
       if (this.bridgeStarting) return this.bridgeStarting;
 
       this.bridgeStarting = (async () => {
         if (health) {
-          // An outdated bridge owns the port: ask it to stop, or stop the one we started
-          debug(`Replacing outdated bridge v${health.version}`);
-          try {
-            await this.api("/shutdown", { method: "POST", body: {} });
-          } catch {}
-          if (this.bridgeProc) {
-            try {
-              await this.bridgeProc.kill(500);
-            } catch {}
-            this.bridgeProc = null;
-          }
-          if (!(await this._waitForPortFree(3000))) {
-            throw new Error(
-              `端口上还运行着旧版桥接（v${health.version || "0.1.x"}，进程 ${health.pid || "?"}）。请关闭旧的 start-bridge 窗口或结束该 node 进程后重试。`
-            );
+          debug(`Replacing bridge v${health.version} (pid ${health.pid})`);
+          const outcome = await this._stopBridgeOnPort(health);
+          if (outcome !== "stopped") {
+            const message = this._staleBridgeMessage(health, outcome);
+            // It keeps the port. If it speaks this protocol and accepted a token, it answers this turn.
+            if ((health.protocol || 1) === BRIDGE_PROTOCOL && this.bridgeToken && outcome !== "no-token") {
+              debug(message);
+              this.setBridgeState("stale", message, health);
+              return health;
+            }
+            throw new Error(message);
           }
           this.bridgeToken = null;
         }
 
-        const scriptPath = await this.findBridgeScript();
-        if (!scriptPath) {
+        const launch = await this.resolveBridgeLaunch();
+        if (!launch) {
           throw new Error(
-            "没有找到桥接脚本 bridge/server.mjs。请确认 think-like-author skill 位于 ~/.agents/skills/ 下，或在配置编辑器里设置 extensions.zotero.think-like-author.bridgeScript。"
+            "没有找到桥接脚本：插件包里没有内置桥接，~/.agents/skills/ 等目录下也没有 think-like-author。请重新安装插件，或在配置编辑器里设置 extensions.zotero.think-like-author.bridgeScript。"
           );
         }
 
@@ -1135,15 +1812,18 @@
         const nodeBin = await this.findNode(Subprocess);
 
         this.setBridgeState("starting", "正在启动本地桥接...", null);
-        debug(`Starting bridge: ${nodeBin} ${scriptPath}`);
+        debug(`Starting ${launch.kind} bridge: ${nodeBin} ${launch.script} (data: ${launch.dataDir})`);
         this.bridgeLogTail = "";
         const port = this.bridgePort;
+        const environment = { ...launch.environment };
+        if (port) environment.TLA_BRIDGE_PORT = port;
+        await IOUtils.makeDirectory(launch.workdir, { createAncestors: true, ignoreExisting: true });
         const proc = await Subprocess.call({
           command: nodeBin,
-          arguments: [scriptPath],
-          workdir: PathUtils.parent(scriptPath),
+          arguments: [launch.script],
+          workdir: launch.workdir,
           stderr: "stdout",
-          environment: port ? { TLA_BRIDGE_PORT: port } : {},
+          environment,
           environmentAppend: true,
         });
         if (this.shuttingDown) {
@@ -1179,7 +1859,7 @@
         while (Date.now() < deadline) {
           await delay(250);
           const h = await this._fetchHealth();
-          if (h && (h.protocol || 1) === BRIDGE_PROTOCOL) {
+          if (this.isBridgeCurrent(h)) {
             await this._loadToken(h);
             this.setBridgeState("ok", "桥接就绪", h);
             return h;
@@ -1189,7 +1869,7 @@
             throw new Error(`桥接进程启动后退出（退出码 ${exitCode}）${tail ? "：" + tail : ""}`);
           }
         }
-        throw new Error("本地桥接启动超时。可以双击 zotero-plugin/start-bridge.bat 手动启动并查看日志。");
+        throw new Error("本地桥接启动超时。桥接的日志在「帮助 → 调试输出记录」里，以 [ThinkLikeAuthor] bridge: 开头。");
       })();
 
       try {
@@ -1272,13 +1952,58 @@
       };
     },
 
-    async saveChildNote(parentItem, markdown, titleSuffix = "") {
-      if (!parentItem) throw new Error("没有选中文献");
-      const library = Zotero.Libraries.get(parentItem.libraryID);
+    assertWritable(libraryID) {
+      const library = Zotero.Libraries.get(libraryID);
       if (library && !library.editable) throw new Error("这个文库是只读的，无法写入笔记");
+    },
 
-      const paperTitle = parentItem.getField("title") || "Paper";
-      const header = titleSuffix ? `Think Like Author · ${titleSuffix} — ${paperTitle}` : `Think Like Author — ${paperTitle}`;
+    /** Title used for a new note about this paper, e.g. "Think Like Author · 片段 #2 — <paper>". */
+    defaultNoteTitle(parentItem, label = "") {
+      let paperTitle = "";
+      try {
+        paperTitle = parentItem?.getField("title") || "";
+      } catch {}
+      paperTitle = paperTitle || "Paper";
+      return label ? `Think Like Author · ${label} — ${paperTitle}` : `Think Like Author — ${paperTitle}`;
+    },
+
+    /**
+     * Existing notes new text can be appended to: the child notes of a regular item, or, for a
+     * standalone PDF, the notes this plugin linked to it. Notes in the trash are left out.
+     */
+    listTargetNotes(parentItem) {
+      if (!parentItem) return [];
+      let notes = [];
+      try {
+        if (parentItem.isRegularItem?.()) {
+          notes = parentItem.getNotes(false).map((id) => Zotero.Items.get(id));
+        } else {
+          notes = (parentItem.relatedItems || [])
+            .map((key) => Zotero.Items.getByLibraryAndKey(parentItem.libraryID, key))
+            .filter((note) => note?.isNote?.() && note.hasTag(NOTE_TAG));
+        }
+      } catch (e) {
+        Zotero.logError(e);
+      }
+      const targets = [];
+      for (const note of notes) {
+        if (!note?.isNote?.() || note.deleted) continue;
+        let title = "";
+        try {
+          title = note.getNoteTitle() || "";
+        } catch {}
+        targets.push({ id: note.id, title: title.trim() || "（无标题笔记）", tagged: note.hasTag(NOTE_TAG), dateModified: note.dateModified || "" });
+      }
+      return sortNoteTargets(targets);
+    },
+
+    /**
+     * Create a note from Markdown under the paper. A PDF without a parent item cannot hold child
+     * notes, so there the note is standalone and linked to the PDF as a related item.
+     */
+    async saveNewNote(parentItem, markdown, heading = "") {
+      if (!parentItem) throw new Error("没有选中文献");
+      this.assertWritable(parentItem.libraryID);
 
       const note = new Zotero.Item("note");
       note.libraryID = parentItem.libraryID;
@@ -1287,17 +2012,30 @@
       } else if (parentItem.parentItemID) {
         note.parentItemID = parentItem.parentItemID;
       }
-      note.setNote(markdownToNoteHtml(markdown, header));
-      note.addTag("think-like-author");
+      note.setNote(markdownToNoteHtml(markdown, String(heading || "").trim()));
+      note.addTag(NOTE_TAG);
       if (!note.parentItemID) {
-        // Standalone PDF: notes cannot hang under an attachment, so link the two instead
         note.addRelatedItem(parentItem);
       }
-      await note.saveTx();
+      // The paper stays selected, so its pane and the conversation remain on screen
+      await note.saveTx({ skipSelect: true });
       if (!note.parentItemID) {
         parentItem.addRelatedItem(note);
         await parentItem.saveTx({ skipDateModifiedUpdate: true });
       }
+      return note;
+    },
+
+    /** Add Markdown to the end of an existing note, under an optional section heading. */
+    async appendToNote(noteID, markdown, sectionHeading = "") {
+      const note = Zotero.Items.get(noteID);
+      if (!note || !note.isNote?.() || note.deleted || !Zotero.Items.exists(note.id)) {
+        throw new Error("目标笔记已被删除或移入回收站，请换一个保存位置");
+      }
+      this.assertWritable(note.libraryID);
+      note.setNote(appendMarkdownToNoteHtml(note.getNote(), markdown, sectionHeading));
+      if (!note.hasTag(NOTE_TAG)) note.addTag(NOTE_TAG);
+      await note.saveTx();
       return note;
     },
 
@@ -1326,9 +2064,8 @@
         if (!res.ok) return null;
         return clean((await res.json()).messages);
       }
-      const script = await this.findBridgeScript();
-      if (!script) return null;
-      const file = PathUtils.join(PathUtils.parent(script), "sessions.json");
+      const file = await this.savedSessionsFile();
+      if (!file) return null;
       if (!(await IOUtils.exists(file))) return [];
       const store = JSON.parse(await IOUtils.readUTF8(file));
       return clean(store?.[`${conv.paperKey}::${conv.backend}`]?.messages);
@@ -1508,7 +2245,9 @@
           let msg = String(failure.message || failure);
           const bridgeVersion = this.bridge.health?.version;
           if (bridgeVersion && this.version && compareVersions(bridgeVersion, this.version) < 0) {
-            msg += `\n本地桥接脚本是 v${bridgeVersion}，插件是 v${this.version}。请把 think-like-author skill 目录更新到最新版，然后重启 Zotero。`;
+            msg += this.configuredScript()
+              ? `\n配置项 bridgeScript 指向的桥接是 v${bridgeVersion}，插件是 v${this.version}。请更新那份桥接脚本。`
+              : `\n端口上的桥接是 v${bridgeVersion}，插件是 v${this.version}。请关闭旧的 start-bridge 窗口或重启 Zotero。`;
           }
           debug(`Run failed: ${msg}`);
           conv.lastError = msg;
@@ -1710,8 +2449,9 @@
       backendSelect.value = self.backend;
       const selectWrap = el(doc, "span", "tla-select-wrap");
       selectWrap.appendChild(backendSelect);
+      const expandBtn = el(doc, "button", "tla-btn tla-btn-sm tla-expand", "加高");
       const resetBtn = el(doc, "button", "tla-btn tla-btn-sm", "新对话");
-      controls.append(startBridgeBtn, selectWrap, resetBtn);
+      controls.append(startBridgeBtn, selectWrap, expandBtn, resetBtn);
       topbar.append(statusWrap, controls);
 
       // Paper info
@@ -1730,7 +2470,51 @@
       btnMode2.title = "在每个研究决策点先让你选，再揭晓作者的做法";
       starters.append(btnMode1, btnMode1Full, btnMode2);
 
-      const chatBox = el(doc, "div", "tla-chat");
+      const chatBox = el(doc, "div", "tla-chat tla-chat-empty");
+
+      // Drag handle under the chat area
+      const resizer = el(doc, "div", "tla-resizer");
+      resizer.setAttribute("role", "separator");
+      resizer.setAttribute("aria-orientation", "horizontal");
+      resizer.setAttribute("aria-label", "调整对话区高度");
+      resizer.setAttribute("tabindex", "0");
+      resizer.title = "拖动调整对话区高度，双击恢复默认高度";
+      resizer.hidden = true;
+
+      // Selection bar of the pick-messages mode
+      const pickBar = el(doc, "div", "tla-pickbar");
+      pickBar.hidden = true;
+      const pickAllBtn = el(doc, "button", "tla-btn tla-btn-sm", "全选");
+      const pickRepliesBtn = el(doc, "button", "tla-btn tla-btn-sm", "仅AI回复");
+      const pickNoneBtn = el(doc, "button", "tla-btn tla-btn-sm", "清空");
+      const pickSaveBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-primary", "保存所选 (0)");
+      const pickCancelBtn = el(doc, "button", "tla-btn tla-btn-sm", "取消");
+      pickBar.append(pickAllBtn, pickRepliesBtn, pickNoneBtn, el(doc, "span", "tla-spacer"), pickSaveBtn, pickCancelBtn);
+
+      // Save-note drawer
+      const drawer = el(doc, "div", "tla-drawer");
+      drawer.hidden = true;
+      const drawerHead = el(doc, "div", "tla-drawer-head");
+      const drawerSrc = el(doc, "span", "tla-drawer-src");
+      drawerHead.append(el(doc, "span", "tla-drawer-title", "存入 Zotero 笔记"), drawerSrc);
+      const drawerPaper = el(doc, "div", "tla-drawer-paper");
+      drawerPaper.hidden = true;
+      const targetSelect = el(doc, "select", "tla-select tla-drawer-target");
+      targetSelect.title = "保存位置：新建一条笔记，或追加到这篇论文已有的笔记末尾";
+      const targetWrap = el(doc, "span", "tla-select-wrap");
+      targetWrap.appendChild(targetSelect);
+      const headingInput = el(doc, "input", "tla-input tla-drawer-heading");
+      headingInput.type = "text";
+      const draftText = el(doc, "textarea", "tla-textarea tla-drawer-text");
+      draftText.rows = 7;
+      draftText.title = "存入前可以删改，支持 Markdown";
+      const drawerErr = el(doc, "div", "tla-drawer-err");
+      drawerErr.hidden = true;
+      const drawerActions = el(doc, "div", "tla-drawer-actions");
+      const drawerCancelBtn = el(doc, "button", "tla-btn", "取消");
+      const drawerConfirmBtn = el(doc, "button", "tla-btn tla-btn-primary", "确认存入");
+      drawerActions.append(drawerCancelBtn, drawerConfirmBtn);
+      drawer.append(drawerHead, drawerPaper, targetWrap, headingInput, draftText, drawerErr, drawerActions);
 
       const chipsRow = el(doc, "div", "tla-chips");
       const chipContinue = el(doc, "button", "tla-btn tla-btn-sm", "继续下一步");
@@ -1743,18 +2527,36 @@
       textarea.placeholder = "直接提问这篇论文，或回复「继续」推进下一步（Enter 发送，Shift+Enter 换行）";
       textarea.rows = 3;
       const footer = el(doc, "div", "tla-footer");
-      const saveAllBtn = el(doc, "button", "tla-btn", "整段对话存入笔记");
+      const saveGroup = el(doc, "div", "tla-save-group");
+      const selBtn = el(doc, "button", "tla-btn tla-btn-sm tla-save-selection", "划选存笔记");
+      const pickBtn = el(doc, "button", "tla-btn tla-btn-sm tla-pick-toggle", "选条存笔记");
+      pickBtn.title = "勾选几条消息，一起存入笔记";
+      const saveAllBtn = el(doc, "button", "tla-btn tla-btn-sm tla-save-all", "整段对话存入笔记");
+      saveGroup.append(selBtn, pickBtn, saveAllBtn);
       const sendWrap = el(doc, "div", "tla-controls");
       const stopBtn = el(doc, "button", "tla-btn", "停止");
       const sendBtn = el(doc, "button", "tla-btn tla-btn-primary", "发送");
       sendWrap.append(stopBtn, sendBtn);
-      footer.append(saveAllBtn, sendWrap);
+      footer.append(saveGroup, sendWrap);
       const toast = el(doc, "div", "tla-toast");
       composer.append(textarea, footer, toast);
 
-      root.append(topbar, paperBox, starters, chatBox, chipsRow, composer);
+      root.append(topbar, paperBox, starters, chatBox, resizer, pickBar, drawer, chipsRow, composer);
 
       const runButtons = [btnMode1, btnMode1Full, btnMode2, chipContinue, chipPlain, chipCracks, sendBtn];
+
+      // Listeners on the window and the document outlive this pane unless removed in destroy()
+      const outerListeners = [];
+      const listenOuter = (target, type, handler, options) => {
+        target.addEventListener(type, handler, options);
+        const entry = { target, type, handler, options };
+        outerListeners.push(entry);
+        return () => {
+          target.removeEventListener(type, handler, options);
+          const idx = outerListeners.indexOf(entry);
+          if (idx !== -1) outerListeners.splice(idx, 1);
+        };
+      };
 
       const view = {
         destroyed: false,
@@ -1767,6 +2569,14 @@
         tickTimer: null,
         toastTimer: null,
         convListener: null,
+        drag: null,
+        selectionText: "",
+        heldSelection: "",
+        ctxMenu: null,
+        pickMode: false,
+        picked: new Set(), // message objects ticked in pick mode
+        pickBoxes: new Map(), // message object -> { box, card }
+        draft: null, // what the save drawer is holding
 
         // --- status & toast
 
@@ -1818,11 +2628,13 @@
           const hasPaper = Boolean(this.paper);
           const hasMessages = Boolean(this.conv?.messages.length);
           // Follow-up chips and note saving refer to an earlier reply, so they need one
-          const hasReply = Boolean(this.conv?.messages.some((m) => m.role === "assistant" && !m.failed && !m.live && m.content));
+          const hasReply = Boolean(this.conv?.messages.some((m) => m.role === "assistant" && isSavableMessage(m)));
           for (const btn of runButtons) btn.disabled = running || !hasPaper;
           stopBtn.hidden = !running;
           resetBtn.disabled = !hasPaper || (!hasMessages && !running);
+          expandBtn.disabled = !hasMessages;
           saveAllBtn.disabled = !hasReply || running;
+          pickBtn.disabled = !hasReply && !this.pickMode;
           chipsRow.hidden = !hasReply;
           backendSelect.disabled = false;
 
@@ -1832,7 +2644,359 @@
             clearInterval(this.tickTimer);
             this.tickTimer = null;
           }
+          this.renderSelectionButton();
+          this.renderPickBar();
           this.renderStatus();
+        },
+
+        // --- chat height
+
+        applyChatHeight() {
+          if (this.destroyed || this.drag) return;
+          const saved = clampChatHeight(self.chatHeight, win.innerHeight);
+          const height = self.chatExpanded ? expandedChatHeight(saved, win.innerHeight) : saved;
+          chatBox.style.height = `${height}px`;
+          expandBtn.textContent = self.chatExpanded ? "还原" : "加高";
+          expandBtn.title = self.chatExpanded ? "回到你设定的对话区高度" : "临时加高对话区，方便通读长回复";
+          expandBtn.setAttribute("aria-pressed", String(self.chatExpanded));
+          expandBtn.classList.toggle("tla-btn-on", self.chatExpanded);
+        },
+
+        startDrag(e) {
+          if (e.button !== 0 || this.drag || this.destroyed) return;
+          e.preventDefault();
+          const pointerId = e.pointerId;
+          const startY = e.clientY;
+          const startHeight = chatBox.getBoundingClientRect().height;
+          let height = startHeight;
+          let moved = false;
+          const removers = [];
+
+          const finish = (commit) => {
+            if (!this.drag) return;
+            for (const remove of removers) remove();
+            try {
+              resizer.releasePointerCapture(pointerId);
+            } catch {}
+            resizer.classList.remove("dragging");
+            root.classList.remove("tla-resizing");
+            this.drag = null;
+            if (this.destroyed) return;
+            if (commit && moved) self.setChatHeight(height);
+            else this.applyChatHeight();
+          };
+          const onMove = (ev) => {
+            if (ev.pointerId !== pointerId) return;
+            if (!moved && Math.abs(ev.clientY - startY) < 2) return;
+            moved = true;
+            height = clampChatHeight(startHeight + ev.clientY - startY, win.innerHeight);
+            chatBox.style.height = `${height}px`;
+          };
+          const onEnd = (ev) => {
+            if (ev.pointerId !== pointerId) return;
+            finish(ev.type === "pointerup");
+          };
+
+          this.drag = { cancel: () => finish(false) };
+          removers.push(
+            listenOuter(win, "pointermove", onMove, true),
+            listenOuter(win, "pointerup", onEnd, true),
+            listenOuter(win, "pointercancel", onEnd, true),
+            listenOuter(win, "blur", () => finish(false), false)
+          );
+          try {
+            resizer.setPointerCapture(pointerId);
+          } catch {}
+          resizer.classList.add("dragging");
+          root.classList.add("tla-resizing");
+        },
+
+        // --- text selected in the chat
+
+        readChatSelection() {
+          const sel = win.getSelection?.();
+          if (!sel || sel.isCollapsed || !sel.rangeCount) return "";
+          if (!chatBox.contains(sel.anchorNode) || !chatBox.contains(sel.focusNode)) return "";
+          return sel.toString().trim();
+        },
+
+        updateSelection() {
+          if (this.destroyed) return;
+          const text = this.readChatSelection();
+          if (text === this.selectionText) return;
+          this.selectionText = text;
+          this.renderSelectionButton();
+        },
+
+        renderSelectionButton() {
+          const active = Boolean(this.selectionText && this.paper);
+          selBtn.disabled = !active;
+          selBtn.classList.toggle("tla-btn-accent", active);
+          selBtn.title = active ? `把划选的 ${this.selectionText.length} 个字存入笔记` : "先在对话里划选一段文字";
+        },
+
+        async quickSaveSelection(markdown) {
+          if (this.destroyed || !this.paper) return;
+          const text = String(markdown || "").trim();
+          if (!text) return;
+          const parentItem = this.paper.parentItem;
+          try {
+            const targets = self.listTargetNotes(parentItem);
+            const own = targets.find((t) => t.tagged);
+            let done;
+            if (own) {
+              await self.appendToNote(own.id, text, "划选摘录");
+              const t = own.title || "";
+              done = `已快速追加到笔记「${t.length > 30 ? `${t.slice(0, 29)}…` : t}」`;
+            } else {
+              const title = self.defaultNoteTitle(parentItem, "划选摘录");
+              const note = await self.saveNewNote(parentItem, text, title);
+              done = note.parentItemID ? "已快速新建这篇论文的 Zotero 子笔记" : "已快速新建独立笔记，并关联到这个 PDF";
+            }
+            if (!this.destroyed) this.showToast(done);
+          } catch (err) {
+            Zotero.logError(err);
+            if (this.destroyed) return;
+            this.openDrawer({ markdown: text, label: "划选摘录" });
+            this.showDrawerError(`快速写入笔记失败：${err?.message || err}`);
+          }
+        },
+
+        openSelectionContextMenu(e) {
+          if (this.destroyed || !this.paper) return;
+          const text = this.readChatSelection();
+          if (!text) return;
+          e.preventDefault();
+          e.stopPropagation();
+
+          if (!this.ctxMenu && typeof doc.createXULElement === "function") {
+            const host = doc.getElementById("mainPopupSet") || doc.documentElement;
+            const popup = doc.createXULElement("menupopup");
+            popup.className = "tla-selection-menu";
+            host.appendChild(popup);
+            this.ctxMenu = popup;
+          }
+          if (!this.ctxMenu) {
+            this.openDrawer({ markdown: text, label: "划选摘录" });
+            return;
+          }
+
+          const popup = this.ctxMenu;
+          popup.replaceChildren();
+
+          const addItem = (label, onCommand) => {
+            const mi = doc.createXULElement("menuitem");
+            mi.setAttribute("label", label);
+            mi.addEventListener("command", onCommand);
+            popup.appendChild(mi);
+          };
+
+          addItem("划选存入笔记（编辑 / 追加）", () => {
+            this.openDrawer({ markdown: text, label: "划选摘录" });
+          });
+          addItem("直接快速存入笔记", () => {
+            this.quickSaveSelection(text);
+          });
+          popup.appendChild(doc.createXULElement("menuseparator"));
+          addItem("复制选中文字", () => {
+            try {
+              Zotero.Utilities.Internal.copyTextToClipboard(text);
+              this.showToast("已复制到剪贴板");
+            } catch (err) {
+              this.showToast(`复制失败：${err?.message || err}`, true);
+            }
+          });
+
+          try {
+            popup.openPopupAtScreen(e.screenX, e.screenY, true);
+          } catch {
+            this.openDrawer({ markdown: text, label: "划选摘录" });
+          }
+        },
+
+        // --- pick-messages mode
+
+        savableMessages() {
+          return this.conv ? this.conv.messages.filter(isSavableMessage) : [];
+        },
+
+        renderPickBar() {
+          pickBar.hidden = !this.pickMode;
+          pickBtn.classList.toggle("tla-btn-on", this.pickMode);
+          pickBtn.setAttribute("aria-pressed", String(this.pickMode));
+          if (!this.pickMode) return;
+          const valid = new Set(this.savableMessages());
+          for (const m of [...this.picked]) {
+            if (!valid.has(m)) this.picked.delete(m);
+          }
+          for (const [m, { box, card }] of this.pickBoxes) {
+            box.checked = this.picked.has(m);
+            card.classList.toggle("picked", box.checked);
+          }
+          pickSaveBtn.textContent = `保存所选 (${this.picked.size})`;
+          pickSaveBtn.disabled = !this.picked.size;
+        },
+
+        setPickMode(on) {
+          on = Boolean(on);
+          if (this.pickMode === on) return;
+          this.pickMode = on;
+          // Start from the replies: the usual wish is to keep what the AI said
+          this.picked = new Set(on ? this.savableMessages().filter((m) => m.role === "assistant") : []);
+          this.renderMessages({ stick: false });
+          this.renderControls();
+        },
+
+        pickWhere(test) {
+          this.picked = new Set(this.savableMessages().filter(test));
+          this.renderPickBar();
+        },
+
+        // --- save-note drawer
+
+        showDrawerError(text) {
+          drawerErr.textContent = text || "";
+          drawerErr.hidden = !text;
+        },
+
+        fillTargets(keepValue) {
+          const draft = this.draft;
+          if (!draft) return;
+          const regular = Boolean(draft.parentItem.isRegularItem?.());
+          const targets = self.listTargetNotes(draft.parentItem);
+          draft.targets = targets;
+          targetSelect.replaceChildren();
+          const fresh = el(doc, "option", null, regular ? "新建子笔记" : "新建独立笔记（关联这个 PDF）");
+          fresh.value = "new";
+          targetSelect.appendChild(fresh);
+          for (const t of targets) {
+            const title = t.title.length > 42 ? `${t.title.slice(0, 41)}…` : t.title;
+            const opt = el(doc, "option", null, `追加到: ${title}`);
+            opt.value = String(t.id);
+            targetSelect.appendChild(opt);
+          }
+          const values = new Set(["new", ...targets.map((t) => String(t.id))]);
+          if (keepValue && values.has(keepValue)) {
+            targetSelect.value = keepValue;
+          } else {
+            // Keep one paper's walkthrough in one note: reuse the note this plugin wrote last
+            const own = targets.find((t) => t.tagged);
+            targetSelect.value = own ? String(own.id) : "new";
+          }
+        },
+
+        syncDrawerHeading() {
+          const draft = this.draft;
+          if (!draft) return;
+          const isNew = targetSelect.value === "new";
+          headingInput.placeholder = isNew ? "笔记标题" : "小节标题（可留空）";
+          headingInput.title = isNew ? "新笔记的标题" : "追加内容上方的小节标题，留空则只加分隔线";
+          if (!draft.headingTouched) {
+            headingInput.value = isNew ? self.defaultNoteTitle(draft.parentItem, draft.label) : draft.label;
+          }
+        },
+
+        renderDrawerPaper() {
+          const draft = this.draft;
+          const elsewhere = Boolean(draft && draft.paperKey !== this.paper?.paperKey);
+          drawerPaper.hidden = !elsewhere;
+          drawerPaper.textContent = elsewhere ? `目标文献：${draft.paperTitle}` : "";
+          drawerPaper.title = drawerPaper.textContent;
+        },
+
+        /** Open the drawer with text to save. Text the user already edited there is kept and added to. */
+        openDrawer({ markdown, label, afterSave = null }) {
+          if (this.destroyed || !this.paper) return;
+          const text = String(markdown || "").trim();
+          if (!text) {
+            this.showToast("没有可存入笔记的内容", true);
+            return;
+          }
+          const current = this.draft;
+          if (current && draftText.value.trim() && draftText.value !== current.initialText) {
+            draftText.value = `${draftText.value.replace(/\s+$/, "")}\n\n---\n\n${text}`;
+            current.initialText = null;
+            if (afterSave) current.afterSave = afterSave;
+            this.showDrawerError("");
+            this.showToast("已加到待存内容的末尾");
+          } else {
+            this.draft = {
+              parentItem: this.paper.parentItem,
+              paperKey: this.paper.paperKey,
+              paperTitle: this.paper.title || "未命名文献",
+              label,
+              initialText: text,
+              headingTouched: false,
+              afterSave,
+              busy: false,
+              targets: [],
+            };
+            draftText.value = text;
+            drawerSrc.textContent = label;
+            drawerSrc.title = label;
+            this.showDrawerError("");
+            this.fillTargets(null);
+            this.syncDrawerHeading();
+            this.renderDrawerPaper();
+            drawer.hidden = false;
+            this.showToast("");
+          }
+          try {
+            drawer.scrollIntoView({ block: "nearest" });
+            draftText.focus({ preventScroll: true });
+          } catch {}
+        },
+
+        closeDrawer() {
+          this.draft = null;
+          drawer.hidden = true;
+          draftText.value = "";
+          headingInput.value = "";
+          targetSelect.replaceChildren();
+          this.showDrawerError("");
+        },
+
+        async confirmDrawer() {
+          const draft = this.draft;
+          if (!draft || draft.busy) return;
+          const markdown = draftText.value.trim();
+          if (!markdown) {
+            this.showDrawerError("内容是空的，没有可存入的文字");
+            return;
+          }
+          const heading = headingInput.value.trim();
+          const target = targetSelect.value;
+          draft.busy = true;
+          drawerConfirmBtn.disabled = true;
+          this.showDrawerError("");
+          try {
+            let done;
+            if (target === "new") {
+              const note = await self.saveNewNote(draft.parentItem, markdown, heading);
+              done = note.parentItemID ? "已新建这篇论文的 Zotero 子笔记" : "已新建独立笔记，并关联到这个 PDF";
+            } else {
+              await self.appendToNote(Number(target), markdown, heading);
+              const title = draft.targets.find((t) => String(t.id) === target)?.title || "";
+              done = `已追加到笔记「${title.length > 30 ? `${title.slice(0, 29)}…` : title}」`;
+            }
+            if (this.destroyed || this.draft !== draft) return;
+            const afterSave = draft.afterSave;
+            this.closeDrawer();
+            if (afterSave) afterSave();
+            this.showToast(done);
+          } catch (err) {
+            Zotero.logError(err);
+            if (this.destroyed || this.draft !== draft) return;
+            // The drawer stays open with the edited text; only the list of notes is re-read
+            this.showDrawerError(`写入笔记失败：${err?.message || err}`);
+            try {
+              this.fillTargets(target);
+              this.syncDrawerHeading();
+            } catch {}
+          } finally {
+            draft.busy = false;
+            drawerConfirmBtn.disabled = false;
+          }
         },
 
         // --- messages
@@ -1854,16 +3018,18 @@
           if (this.destroyed) return;
           const conv = this.conv;
           this.liveNode = null;
+          this.pickBoxes = new Map();
           const frag = doc.createDocumentFragment();
+          const empty = !conv || !conv.messages.length;
 
-          if (!conv || !conv.messages.length) {
+          if (empty) {
             frag.appendChild(
               el(
                 doc,
                 "div",
                 "tla-empty",
                 this.paper
-                  ? "点上方「分步复盘」或「决策闯关」，用作者视角拆解这篇论文；也可以在下方直接提问。任意一条回复或整段对话都可以存为这篇论文的 Zotero 子笔记。"
+                  ? "点上方「分步复盘」或「决策闯关」，用作者视角拆解这篇论文；也可以在下方直接提问。单条回复、划选的文字、勾选的几条消息或整段对话，都可以存入这篇论文的 Zotero 笔记。"
                   : "选中一篇文献或它的 PDF 后即可开始。"
               )
             );
@@ -1871,14 +3037,31 @@
             let replyNo = 0;
             for (const m of conv.messages) {
               const card = el(doc, "div", `tla-msg tla-msg-${m.role}${m.error ? " err" : ""}`);
+              let main = card;
+              if (this.pickMode && isSavableMessage(m)) {
+                const box = el(doc, "input", "tla-pick");
+                box.type = "checkbox";
+                box.checked = this.picked.has(m);
+                box.title = "勾选后存入笔记";
+                box.addEventListener("change", () => {
+                  if (box.checked) this.picked.add(m);
+                  else this.picked.delete(m);
+                  this.renderPickBar();
+                });
+                main = el(doc, "div", "tla-msg-main");
+                card.classList.add("tla-pickable");
+                card.classList.toggle("picked", box.checked);
+                card.append(box, main);
+                this.pickBoxes.set(m, { box, card });
+              }
               if (m.role !== "assistant") {
-                card.textContent = m.content;
+                main.textContent = m.content;
                 frag.appendChild(card);
                 continue;
               }
               replyNo++;
               const content = el(doc, "div", "tla-content");
-              card.appendChild(content);
+              main.appendChild(content);
               if (m.live) {
                 this.liveNode = content;
                 this.renderLiveNode(m);
@@ -1897,7 +3080,7 @@
                 retryBtn.addEventListener("click", () => this.run({ ...m.retry, skipConfirm: true }));
                 actions.append(retryBtn);
                 meta.append(el(doc, "span", "tla-msg-tag", "这一轮没有保存"), actions);
-                card.appendChild(meta);
+                main.appendChild(meta);
               }
 
               if (!m.live && !m.error && m.content) {
@@ -1914,28 +3097,22 @@
                     this.showToast(`复制失败：${err.message}`, true);
                   }
                 });
-                const noteBtn = el(doc, "button", "tla-btn tla-btn-sm", "存入笔记");
-                noteBtn.addEventListener("click", async () => {
-                  noteBtn.disabled = true;
-                  try {
-                    await self.saveChildNote(this.paper?.parentItem, m.content, `片段 #${no}`);
-                    this.showToast("已保存为这篇论文的 Zotero 子笔记");
-                  } catch (err) {
-                    this.showToast(`写入笔记失败：${err.message}`, true);
-                  } finally {
-                    noteBtn.disabled = false;
-                  }
-                });
+                const noteBtn = el(doc, "button", "tla-btn tla-btn-sm tla-save-one", "存入笔记");
+                noteBtn.addEventListener("click", () => this.openDrawer({ markdown: m.content, label: `片段 #${no}` }));
                 actions.append(copyBtn, noteBtn);
                 meta.append(tag, actions);
-                card.appendChild(meta);
+                main.appendChild(meta);
               }
               frag.appendChild(card);
             }
           }
 
+          const top = chatBox.scrollTop;
           chatBox.replaceChildren(frag);
-          if (stick) chatBox.scrollTop = chatBox.scrollHeight;
+          // An empty conversation shows only the hint, at its natural height
+          chatBox.classList.toggle("tla-chat-empty", empty);
+          resizer.hidden = empty;
+          chatBox.scrollTop = stick ? chatBox.scrollHeight : top;
         },
 
         scheduleLiveRender() {
@@ -1993,6 +3170,10 @@
           this.conv = null;
           this.convListener = null;
           this.liveNode = null;
+          // Ticks and selected text belong to the conversation that was on screen
+          this.pickMode = false;
+          this.picked = new Set();
+          this.selectionText = this.heldSelection = "";
         },
 
         renderPaper() {
@@ -2032,7 +3213,14 @@
           this.paper = paper;
           backendSelect.value = self.backend;
           this.attach(paper ? self.getConversation(paper.paperKey, backendSelect.value) : null);
+          // A drawer the user has not typed in follows the selection; edited text is kept,
+          // still addressed to the paper it was opened for
+          if (this.draft && this.draft.paperKey !== paper?.paperKey && draftText.value === this.draft.initialText) {
+            this.closeDrawer();
+          }
+          this.renderDrawerPaper();
           this.renderPaper();
+          this.applyChatHeight();
           this.renderMessages();
           this.renderControls();
           this.showToast(this.conv?.lastError && !this.conv.running ? this.conv.lastError : "", true);
@@ -2082,15 +3270,30 @@
         },
 
         destroy() {
+          if (this.drag) this.drag.cancel();
           this.destroyed = true;
           this.bindToken++;
           this.detach();
+          this.draft = null;
+          this.pickBoxes = new Map();
+          for (const { target, type, handler, options } of outerListeners.splice(0)) {
+            try {
+              target.removeEventListener(type, handler, options);
+            } catch {}
+          }
           for (const t of [this.liveTimer, this.toastTimer]) {
             if (t) clearTimeout(t);
           }
           if (this.tickTimer) clearInterval(this.tickTimer);
           this.liveTimer = this.toastTimer = this.tickTimer = null;
           try {
+            if (this.ctxMenu) {
+              try {
+                this.ctxMenu.hidePopup?.();
+              } catch {}
+              this.ctxMenu.remove();
+              this.ctxMenu = null;
+            }
             root.remove();
           } catch {}
         },
@@ -2107,6 +3310,10 @@
         }
       });
       textarea.addEventListener("keypress", (e) => e.stopPropagation());
+      for (const field of [draftText, headingInput]) {
+        field.addEventListener("keydown", (e) => e.stopPropagation());
+        field.addEventListener("keypress", (e) => e.stopPropagation());
+      }
 
       chatBox.addEventListener("click", (e) => {
         const link = e.target.closest?.(".tla-link");
@@ -2115,6 +3322,64 @@
           Zotero.launchURL(link.dataset.href);
         }
       });
+      chatBox.addEventListener("contextmenu", (e) => view.openSelectionContextMenu(e));
+
+      // Chat height: drag, arrow keys, double-click for the default, and the tall-mode toggle
+      resizer.addEventListener("pointerdown", (e) => view.startDrag(e));
+      resizer.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        if (view.drag) view.drag.cancel();
+        self.setChatHeight(DEFAULT_CHAT_HEIGHT);
+      });
+      resizer.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+        e.preventDefault();
+        e.stopPropagation();
+        const step = e.key === "ArrowDown" ? 24 : -24;
+        self.setChatHeight(clampChatHeight(chatBox.getBoundingClientRect().height + step, win.innerHeight));
+      });
+      expandBtn.addEventListener("click", () => self.toggleChatExpanded());
+
+      // Selected text is remembered as it changes, so it survives the click on the save button
+      listenOuter(doc, "selectionchange", () => view.updateSelection(), false);
+      chatBox.addEventListener("mouseup", () => view.updateSelection());
+      chatBox.addEventListener("keyup", () => view.updateSelection());
+      selBtn.addEventListener("mousedown", (e) => {
+        view.heldSelection = view.selectionText || view.readChatSelection();
+        e.preventDefault(); // focus stays put, and with it the selection
+      });
+      selBtn.addEventListener("click", () => {
+        const text = view.heldSelection || view.selectionText || view.readChatSelection();
+        view.heldSelection = "";
+        if (!text) {
+          view.showToast("先在对话里划选一段文字", true);
+          return;
+        }
+        view.openDrawer({ markdown: text, label: "划选摘录" });
+      });
+
+      pickBtn.addEventListener("click", () => view.setPickMode(!view.pickMode));
+      pickAllBtn.addEventListener("click", () => view.pickWhere(() => true));
+      pickRepliesBtn.addEventListener("click", () => view.pickWhere((m) => m.role === "assistant"));
+      pickNoneBtn.addEventListener("click", () => view.pickWhere(() => false));
+      pickCancelBtn.addEventListener("click", () => view.setPickMode(false));
+      pickSaveBtn.addEventListener("click", () => {
+        // Conversation order, whatever order the boxes were ticked in
+        const chosen = view.savableMessages().filter((m) => view.picked.has(m));
+        if (!chosen.length) return;
+        view.openDrawer({
+          markdown: messagesToMarkdown(chosen),
+          label: `所选 ${chosen.length} 条消息`,
+          afterSave: () => view.setPickMode(false),
+        });
+      });
+
+      targetSelect.addEventListener("change", () => view.syncDrawerHeading());
+      headingInput.addEventListener("input", () => {
+        if (view.draft) view.draft.headingTouched = true;
+      });
+      drawerCancelBtn.addEventListener("click", () => view.closeDrawer());
+      drawerConfirmBtn.addEventListener("click", () => view.confirmDrawer());
 
       backendSelect.addEventListener("change", () => {
         self.backend = backendSelect.value;
@@ -2169,23 +3434,12 @@
         if (view.conv) self.stopRun(view.conv);
       });
 
-      saveAllBtn.addEventListener("click", async () => {
-        if (!view.conv?.messages.length || !view.paper) return;
-        const combined = view.conv.messages
-          .filter((m) => !m.error && !m.failed)
-          .map((m) => (m.role === "user" ? `> **问：** ${m.content.replace(/\n+/g, " ")}` : m.content))
-          .join("\n\n---\n\n");
-        saveAllBtn.disabled = true;
-        try {
-          await self.saveChildNote(view.paper.parentItem, combined, "完整复盘");
-          view.showToast("整段对话已保存为这篇论文的 Zotero 子笔记");
-        } catch (err) {
-          view.showToast(`写入笔记失败：${err.message}`, true);
-        } finally {
-          view.renderControls();
-        }
+      saveAllBtn.addEventListener("click", () => {
+        if (!view.conv || !view.paper) return;
+        view.openDrawer({ markdown: messagesToMarkdown(view.conv.messages), label: "完整复盘" });
       });
 
+      view.applyChatHeight();
       view.renderPaper();
       view.renderMessages();
       view.renderControls();
@@ -2194,9 +3448,22 @@
 
     // Exposed for tests
     _markdownToNoteHtml: markdownToNoteHtml,
+    _appendMarkdownToNoteHtml: appendMarkdownToNoteHtml,
+    _clampChatHeight: clampChatHeight,
+    _tallChatHeight: tallChatHeight,
+    _expandedChatHeight: expandedChatHeight,
+    _messagesToMarkdown: messagesToMarkdown,
+    _isSavableMessage: isSavableMessage,
+    _sortNoteTargets: sortNoteTargets,
     _renderMarkdownToNode: renderMarkdownToNode,
     _parseBlocks: parseBlocks,
     _nodeCandidateDirs: nodeCandidateDirs,
+    _parseRuntimeManifest: parseRuntimeManifest,
+    _syncRuntime: syncRuntime,
+    _hasSavedSessions: hasSavedSessions,
+    _migrateLegacySessions: migrateLegacySessions,
+    _orderTokenFiles: orderTokenFiles,
+    _bridgeIsCurrent: bridgeIsCurrent,
   };
 
   Zotero.ThinkLikeAuthor = ThinkLikeAuthor;

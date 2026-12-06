@@ -1,6 +1,7 @@
 // Run with: node --test bridge/test/*.test.mjs
 // Loads addon/content/plugin.js outside Zotero (with stand-in globals) and checks the parts that
-// need no Zotero window: the Markdown renderers and the search for Node.js.
+// need no Zotero window: the Markdown renderers, appending to a note, the chat height limits,
+// the Markdown built from chosen messages, and the search for Node.js.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -259,4 +260,210 @@ test('Windows: PATH entries are unquoted and the standard install folders are ad
     'C:\\Users\\张三\\AppData\\Local\\Programs\\nodejs',
     'D:\\nvm 链接\\nodejs',
   ]);
+});
+
+// ---------- Appending to an existing note ----------
+
+const append = (html, md, heading) => plugin._appendMarkdownToNoteHtml(html, md, heading);
+const count = (text, needle) => text.split(needle).length - 1;
+
+test('append: the block goes inside the schema v9 root, after the existing content', () => {
+  const existing = '<div data-schema-version="9"><h1>Think Like Author — Paper</h1>\n<p>Step 1 &amp; <strong>more</strong></p></div>';
+  const out = append(existing, 'Step 2 with **bold**\n\n- a\n- b', '第二步');
+  assert.equal(
+    out,
+    '<div data-schema-version="9"><h1>Think Like Author — Paper</h1>\n<p>Step 1 &amp; <strong>more</strong></p>\n<hr/>\n<h2>第二步</h2>\n<p>Step 2 with <strong>bold</strong></p>\n<ul><li>a</li><li>b</li></ul></div>',
+  );
+  assert.ok(out.startsWith(existing.slice(0, -'</div>'.length)), 'existing markup is untouched');
+  assert.equal(count(out, 'data-schema-version'), 1);
+  assert.equal(count(out, '<div'), 1);
+  assert.equal(count(out, '</div>'), 1);
+});
+
+test('append: repeated appends keep one root and every earlier block', () => {
+  let html = plugin._markdownToNoteHtml('first', 'Title');
+  for (const n of [2, 3, 4]) html = append(html, `reply ${n}`, `片段 #${n}`);
+  assert.equal(count(html, 'data-schema-version'), 1);
+  assert.equal(count(html, '<hr/>'), 3);
+  assert.equal(html, '<div data-schema-version="9"><h1>Title</h1>\n<p>first</p>\n<hr/>\n<h2>片段 #2</h2>\n<p>reply 2</p>\n<hr/>\n<h2>片段 #3</h2>\n<p>reply 3</p>\n<hr/>\n<h2>片段 #4</h2>\n<p>reply 4</p></div>');
+});
+
+test('append: a v8 root keeps its version, attributes and trailing whitespace handling', () => {
+  assert.equal(append('<div data-schema-version="8"><p>old</p></div>', 'new'), '<div data-schema-version="8"><p>old</p>\n<hr/>\n<p>new</p></div>');
+  assert.equal(
+    append('  <div class="x" data-schema-version=\'8\' data-citation-items="%5B%5D"><p>old</p>\n</div>\n', 'new', 'H'),
+    '  <div class="x" data-schema-version=\'8\' data-citation-items="%5B%5D"><p>old</p>\n<hr/>\n<h2>H</h2>\n<p>new</p></div>\n',
+  );
+});
+
+test('append: nested divs inside the root do not confuse where the root closes', () => {
+  const existing = '<div data-schema-version="9"><p>a</p><div class="inner"><div>deep</div></div><p>z</p></div>';
+  assert.equal(append(existing, 'new'), '<div data-schema-version="9"><p>a</p><div class="inner"><div>deep</div></div><p>z</p>\n<hr/>\n<p>new</p></div>');
+});
+
+test('append: an empty note gets the block alone, with no leading rule', () => {
+  for (const empty of ['', '   \n', null, undefined]) {
+    assert.equal(append(empty, 'text', 'H'), '<div data-schema-version="9"><h2>H</h2>\n<p>text</p></div>');
+  }
+  assert.equal(append('<div data-schema-version="9"></div>', 'text'), '<div data-schema-version="9"><p>text</p></div>');
+  assert.equal(append('<div data-schema-version="8"><p></p></div>', 'text', 'H'), '<div data-schema-version="8"><h2>H</h2>\n<p>text</p></div>');
+  assert.equal(append('<div data-schema-version="9"><p>&nbsp;</p>\n</div>', 'text'), '<div data-schema-version="9"><p>text</p></div>');
+  // an image is content even though it has no text
+  const withImage = '<div data-schema-version="9"><p><img data-attachment-key="ABCD1234" width="10"/></p></div>';
+  assert.equal(append(withImage, 'text'), `${withImage.slice(0, -6)}\n<hr/>\n<p>text</p></div>`);
+});
+
+test('append: bare HTML without a schema root stays bare', () => {
+  assert.equal(append('<p>old note</p>', 'new', 'H'), '<p>old note</p>\n<hr/>\n<h2>H</h2>\n<p>new</p>');
+  assert.equal(append('plain text\n', 'new'), 'plain text\n<hr/>\n<p>new</p>');
+  // an older wrapper that is not a schema root, and content after a schema div
+  assert.equal(append('<div class="zotero-note znv1"><p>old</p></div>', 'new'), '<div class="zotero-note znv1"><p>old</p></div>\n<hr/>\n<p>new</p>');
+  assert.equal(
+    append('<div data-schema-version="9"><p>a</p></div><p>stray</p>', 'new'),
+    '<div data-schema-version="9"><p>a</p></div><p>stray</p>\n<hr/>\n<p>new</p>',
+  );
+  assert.equal(append('<div data-schema-version="9"><p>never closed</p>', 'new'), '<div data-schema-version="9"><p>never closed</p>\n<hr/>\n<p>new</p>');
+  for (const html of ['<p>old note</p>', '<div class="zotero-note znv1"><p>old</p></div>']) {
+    assert.ok(!append(html, 'new').includes('data-schema-version'));
+  }
+});
+
+test('append: heading and text are escaped, and only emitter tags are added', () => {
+  const existing = '<div data-schema-version="9"><p>kept</p></div>';
+  const out = append(existing, HOSTILE, '<img src=x onerror=alert(1)> & "q" </div><script>x</script>');
+  assert.ok(out.includes('<h2>&lt;img src=x onerror=alert(1)&gt; &amp; &quot;q&quot; &lt;/div&gt;&lt;script&gt;x&lt;/script&gt;</h2>'));
+  assert.equal(count(out, '<div'), 1);
+  assert.equal(count(out, '</div>'), 1);
+  assert.ok(out.endsWith('</div>'));
+  const allowed = new Set(['div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'code', 'pre', 'a', 'blockquote', 'ul', 'ol', 'li', 'table', 'tbody', 'tr', 'th', 'td']);
+  for (const [, name] of out.matchAll(/<\/?([a-zA-Z][\w-]*)/g)) assert.ok(allowed.has(name.toLowerCase()), `unexpected <${name}>`);
+  assert.ok(!/href="(?!https?:\/\/)/.test(out));
+  assert.ok(!/\son\w+=/.test(out.replace(/&lt;.*?&gt;/g, '')));
+});
+
+test('append: the heading is optional and blank headings are dropped', () => {
+  const existing = '<div data-schema-version="9"><p>a</p></div>';
+  for (const heading of [undefined, null, '', '   ']) {
+    assert.equal(append(existing, 'b', heading), '<div data-schema-version="9"><p>a</p>\n<hr/>\n<p>b</p></div>');
+  }
+  assert.equal(append(existing, 'b', '  小节  '), '<div data-schema-version="9"><p>a</p>\n<hr/>\n<h2>小节</h2>\n<p>b</p></div>');
+});
+
+// ---------- Chat height ----------
+
+test('clampChatHeight keeps the height within 160 px and min(900, 78% of the window)', () => {
+  const clamp = plugin._clampChatHeight;
+  assert.equal(clamp(380, 1000), 380);
+  assert.equal(clamp(159, 1000), 160);
+  assert.equal(clamp(-50, 1000), 160);
+  assert.equal(clamp(0, 1000), 160);
+  assert.equal(clamp(780, 1000), 780);
+  assert.equal(clamp(781, 1000), 780);
+  assert.equal(clamp(5000, 1000), 780);
+  assert.equal(clamp(5000, 2000), 900);
+  assert.equal(clamp(900, 1154), 900);
+  assert.equal(clamp(900, 1153), 899);
+  assert.equal(clamp(400.6, 1000), 401);
+  assert.equal(clamp(600, 500), 390);
+  // a window too small for the lower bound still gets the lower bound
+  assert.equal(clamp(600, 150), 160);
+  assert.equal(clamp(100, 150), 160);
+});
+
+test('clampChatHeight falls back to the default height and to the fixed limits', () => {
+  const clamp = plugin._clampChatHeight;
+  for (const bad of [undefined, null, '', 'abc', NaN, Infinity, {}]) assert.equal(clamp(bad, 1000), 380, String(bad));
+  assert.equal(clamp('420', 1000), 420);
+  for (const noWindow of [undefined, null, 0, -1, NaN, 'x']) {
+    assert.equal(clamp(5000, noWindow), 900);
+    assert.equal(clamp(10, noWindow), 160);
+  }
+});
+
+test('the tall reading height is min(760, 65% of the window) and always differs from a lower saved height', () => {
+  assert.equal(plugin._tallChatHeight(1000), 650);
+  assert.equal(plugin._tallChatHeight(2000), 760);
+  assert.equal(plugin._tallChatHeight(768), 499);
+  assert.equal(plugin._tallChatHeight(200), 160);
+  assert.equal(plugin._expandedChatHeight(380, 1000), 650);
+  assert.equal(plugin._expandedChatHeight(380, 2000), 760);
+  // a saved height at or above the tall height expands to the limit instead
+  assert.equal(plugin._expandedChatHeight(700, 1000), 780);
+  assert.equal(plugin._expandedChatHeight(800, 2000), 900);
+});
+
+// ---------- Markdown for chosen messages ----------
+
+const CONVERSATION = [
+  { role: 'user', content: '开始分步复盘（Mode 1）' },
+  { role: 'assistant', content: '## 第一步\n\n我当时卡在 **一个** 问题上。\n' },
+  { role: 'user', content: '为什么不用\n\n  面板数据？\n', failed: true },
+  { role: 'assistant', content: '调用失败：CLI 返回错误', error: true, failed: true, retry: {} },
+  { role: 'user', content: '为什么不用\n面板数据？' },
+  { role: 'assistant', content: '因为拿不到。', partial: true },
+  { role: 'user', content: '继续' },
+  { role: 'assistant', content: '', live: true },
+  { role: 'assistant', content: '   ' },
+];
+
+test('messages: failed turns, the reply still being written and empty messages are left out', () => {
+  assert.deepEqual(
+    CONVERSATION.map((m) => plugin._isSavableMessage(m)),
+    [true, true, false, false, true, true, true, false, false],
+  );
+  assert.equal(plugin._isSavableMessage(null), false);
+  assert.equal(plugin._isSavableMessage({ role: 'assistant' }), false);
+  assert.equal(plugin._isSavableMessage({ role: 'assistant', content: 'half', live: true }), false);
+});
+
+test('messages: questions become one-line quotes and replies keep their Markdown', () => {
+  assert.equal(
+    plugin._messagesToMarkdown(CONVERSATION),
+    [
+      '> **问：** 开始分步复盘（Mode 1）',
+      '## 第一步\n\n我当时卡在 **一个** 问题上。',
+      '> **问：** 为什么不用 面板数据？',
+      '因为拿不到。',
+      '> **问：** 继续',
+    ].join('\n\n---\n\n'),
+  );
+});
+
+test('messages: a chosen subset keeps its order, and one reply alone has no separators', () => {
+  const md = plugin._messagesToMarkdown([CONVERSATION[1], CONVERSATION[3], CONVERSATION[5]]);
+  assert.equal(md, '## 第一步\n\n我当时卡在 **一个** 问题上。\n\n---\n\n因为拿不到。');
+  assert.ok(!md.includes('调用失败'));
+  assert.equal(plugin._messagesToMarkdown([CONVERSATION[5]]), '因为拿不到。');
+  assert.equal(plugin._messagesToMarkdown([CONVERSATION[3]]), '');
+  assert.equal(plugin._messagesToMarkdown([]), '');
+  assert.equal(plugin._messagesToMarkdown(undefined), '');
+});
+
+test('messages: the assembled Markdown turns into a note and appends as one block', () => {
+  const md = plugin._messagesToMarkdown([CONVERSATION[4], CONVERSATION[5]]);
+  assert.equal(noteHtml(md), '<blockquote><p><strong>问：</strong> 为什么不用 面板数据？</p></blockquote>\n<hr/>\n<p>因为拿不到。</p>');
+  assert.equal(
+    append('<div data-schema-version="9"><p>a</p></div>', md, '所选 2 条消息'),
+    '<div data-schema-version="9"><p>a</p>\n<hr/>\n<h2>所选 2 条消息</h2>\n<blockquote><p><strong>问：</strong> 为什么不用 面板数据？</p></blockquote>\n<hr/>\n<p>因为拿不到。</p></div>',
+  );
+});
+
+// ---------- Append targets ----------
+
+test('append targets: notes written by this plugin come first, then the most recently modified', () => {
+  const sorted = plugin._sortNoteTargets([
+    { id: 1, tagged: false, dateModified: '2026-12-06 10:00:00' },
+    { id: 2, tagged: true, dateModified: '2026-12-01 08:00:00' },
+    { id: 3, tagged: true, dateModified: '2026-12-05 09:30:00' },
+    { id: 4, tagged: false, dateModified: '2026-12-06 11:00:00' },
+    { id: 5, tagged: false },
+  ]);
+  assert.deepEqual(Array.from(sorted, (t) => t.id), [3, 2, 4, 1, 5]);
+  // saved within the same second: the note created later comes first
+  const tie = plugin._sortNoteTargets([
+    { id: 7, tagged: true, dateModified: '2026-12-06 10:00:00' },
+    { id: 9, tagged: true, dateModified: '2026-12-06 10:00:00' },
+    { id: 8, tagged: false, dateModified: '2026-12-06 10:00:00' },
+  ]);
+  assert.deepEqual(Array.from(tie, (t) => t.id), [9, 7, 8]);
 });

@@ -705,3 +705,122 @@ test('through cmd.exe, percent signs and other metacharacters in paths stay lite
   assert.equal(report.args[report.args.indexOf('--cd') + 1], path.dirname(pdf));
   assert.equal(report.cwd, path.dirname(pdf));
 });
+
+// ---------- POST /shutdown (used to swap the bridge after a plugin update) ----------
+
+function exitOf(bridge) {
+  return bridge.child.exitCode !== null
+    ? Promise.resolve(bridge.child.exitCode)
+    : new Promise((r) => bridge.child.on('exit', (code) => r(code)));
+}
+
+async function portFree(port) {
+  try {
+    await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+test('/shutdown needs the token, a local Host and no web-page Origin', async () => {
+  const bridge = await startBridge('shutdown-auth', 17470, installFakeClis(path.join(root, 'shutdown-auth', 'bin'), ['codex']));
+  const host = `127.0.0.1:${bridge.port}`;
+  const post = (headers) => rawRequest(bridge, { method: 'POST', pathname: '/shutdown', headers, body: '{}' });
+  assert.equal((await post({ Host: host })).status, 401);
+  assert.equal((await post({ Host: host, 'X-TLA-Token': 'wrong' })).status, 401);
+  assert.equal((await post({ Host: `evil.example:${bridge.port}`, 'X-TLA-Token': TOKEN })).status, 403);
+  assert.equal((await post({ Host: host, 'X-TLA-Token': TOKEN, Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await post({ Host: host, 'X-TLA-Token': TOKEN, Origin: `http://${host}` })).status, 403);
+  // a GET to the same path is not a shutdown
+  assert.equal((await rawRequest(bridge, { pathname: '/shutdown', headers: { Host: host, 'X-TLA-Token': TOKEN } })).status, 404);
+  const malformed = await rawRequest(bridge, { method: 'POST', pathname: '/shutdown', headers: { Host: host, 'X-TLA-Token': TOKEN }, body: '{oops' });
+  assert.equal(malformed.status, 400);
+  assert.equal(bridge.child.exitCode, null, 'still running after refused requests');
+  assert.ok(doneOf(await chat(bridge, { itemKey: 'AUTH', backend: 'codex', message: 'still here' })));
+  bridge.child.kill();
+});
+
+test('/shutdown answers 409 while a reply streams, and force: true stops the stream', async () => {
+  const bridge = await startBridge('shutdown-busy', 17471, installFakeClis(path.join(root, 'shutdown-busy', 'bin'), ['claude']));
+  const headers = { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN };
+  const pending = chat(bridge, { itemKey: 'BUSY', backend: 'claude', message: '[[scenario:slow]] [[tag:busy]]', reset: true });
+  const pids = await slowPids(bridge, 'busy');
+  assert.ok(pids, 'slow run started');
+
+  for (const body of ['{}', '{"force":false}', '{"force":"true"}', '{"force":1}']) {
+    const res = await rawRequest(bridge, { method: 'POST', pathname: '/shutdown', headers, body });
+    assert.equal(res.status, 409, body);
+    assert.equal(JSON.parse(res.text).activeRuns, 1);
+  }
+  assert.equal(bridge.child.exitCode, null);
+  assert.ok(alive(pids.pid), 'the reply keeps streaming after a refused shutdown');
+
+  const forced = await rawRequest(bridge, { method: 'POST', pathname: '/shutdown', headers, body: '{"force":true}' });
+  assert.equal(forced.status, 200);
+  const events = await Promise.race([pending, sleep(8000).then(() => null)]);
+  assert.ok(events, 'the stream ends');
+  assert.equal(await exitOf(bridge), 0);
+  assert.ok(await waitFor(() => !alive(pids.pid) && !alive(pids.grandchild)), 'CLI tree stopped');
+  assert.ok(!fs.existsSync(path.join(bridge.dataDir, '.bridge-token')), 'token file removed');
+});
+
+test('idle /shutdown answers 200, removes the token file, frees the port and exits with code 0', async () => {
+  const bridge = await startBridge('shutdown-idle', 17472, installFakeClis(path.join(root, 'shutdown-idle', 'bin'), ['codex']));
+  const tokenFile = path.join(bridge.dataDir, '.bridge-token');
+  assert.equal(fs.readFileSync(tokenFile, 'utf8'), TOKEN);
+  assert.ok(doneOf(await chat(bridge, { itemKey: 'IDLE', backend: 'codex', message: 'one turn first' })));
+
+  const res = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '{}',
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.text), { ok: true, version: bridge.health.version, pid: bridge.health.pid });
+  assert.equal(await exitOf(bridge), 0, bridge.log());
+  assert.ok(!fs.existsSync(tokenFile));
+  assert.ok(await portFree(bridge.port));
+  // the saved conversation stays
+  const saved = JSON.parse(fs.readFileSync(path.join(bridge.dataDir, 'sessions.json'), 'utf8'));
+  assert.equal(saved['IDLE::codex'].messages.length, 2);
+  assert.match(bridge.log(), /Shutdown requested/);
+});
+
+test('a token file rewritten by another bridge is left in place on shutdown', async () => {
+  const bridge = await startBridge('shutdown-foreign', 17473, installFakeClis(path.join(root, 'shutdown-foreign', 'bin'), ['codex']));
+  const tokenFile = path.join(bridge.dataDir, '.bridge-token');
+  fs.writeFileSync(tokenFile, 'token-of-a-newer-bridge');
+  const res = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '',
+  });
+  assert.equal(res.status, 200);
+  assert.equal(await exitOf(bridge), 0);
+  assert.equal(fs.readFileSync(tokenFile, 'utf8'), 'token-of-a-newer-bridge');
+});
+
+test('without TLA_SKILL_DIR, a bridge laid out like the extracted runtime finds the skill beside it', async () => {
+  const runtime = path.join(root, 'layout', 'runtime');
+  for (const f of ['server.mjs', 'cli-utils.mjs']) write(path.join(runtime, 'bridge', f), fs.readFileSync(path.join(HERE, '..', f)));
+  write(path.join(runtime, 'skill', 'SKILL.md'), '# skill\n');
+  const binDir = installFakeClis(path.join(root, 'layout', 'bin'), ['codex']);
+  const { env, dataDir } = bridgeEnv('layout', 17474, binDir);
+  const child = spawn(process.execPath, [path.join(runtime, 'bridge', 'server.mjs')], { env, windowsHide: true, stdio: 'ignore' });
+  bridges.push({ child });
+  const health = await waitFor(async () => {
+    try {
+      return await (await fetch('http://127.0.0.1:17474/health')).json();
+    } catch {
+      return null;
+    }
+  });
+  assert.ok(health);
+  assert.equal(health.skillDir, path.join(runtime, 'skill'));
+  assert.equal(health.skillFound, true);
+  assert.equal(health.tokenFile, path.join(dataDir, '.bridge-token'));
+  child.kill();
+});

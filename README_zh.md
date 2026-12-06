@@ -126,14 +126,14 @@ git clone https://github.com/YunbiaoWang/think-like-author .agents/skills/think-
 
 ### Zotero 插件（Zotero 7–10，可选）
 
-如果你想直接在 Zotero 文献面板或 PDF 阅读器右侧栏里调用本机 **Claude Code / Antigravity (`agy`) / Codex** CLI 拆解当前论文，并一键把复盘存为 Zotero 子笔记（需要本机装有 Node.js 18+ 且至少登录了一个上述 CLI）：
+如果你想直接在 Zotero 文献面板或 PDF 阅读器右侧栏里调用本机 **Claude Code / Antigravity (`agy`) / Codex** CLI 拆解当前论文，并把复盘灵活存为 Zotero 子笔记（仅需本机装有 Node.js 18+ 且至少登录了一个上述 CLI）：
 
-1. 先按上面的命令把本仓库克隆到任一默认 skills 目录（例如 `~/.agents/skills/think-like-author` 或 `~/.claude/skills/think-like-author`），插件会自动定位 `SKILL.md` 和本地桥接脚本。
-2. 打开 Zotero，进入 **工具 → 插件**，点右上角齿轮，选择 **从文件安装插件...**。
-3. 选中仓库里的 [`zotero-plugin/dist/think-like-author-zotero.xpi`](./zotero-plugin/dist/think-like-author-zotero.xpi)。
-4. 选中任意论文（或打开其 PDF），点右侧边栏的 **Think Like Author** 图标（或右键文献 → `Think Like Author`）即可开始 **分步复盘 (Mode 1)**、**决策闯关 (Mode 2)** 或自由提问；本地桥接会在首次提问时自动在后台拉起，任意回复或整段对话都可一键写入该论文的 Zotero 子笔记。
+1. 直接下载 [`think-like-author-zotero.xpi`](https://raw.githubusercontent.com/YunbiaoWang/think-like-author/main/zotero-plugin/dist/think-like-author-zotero.xpi)——**无需 `git clone`**（`.xpi` 已自包含界面、本地桥接脚本与 `think-like-author` skill）。
+2. 打开 Zotero，进入 **工具 → 插件**，点右上角齿轮 → **从文件安装插件...**，选中刚才下载的 `.xpi`。
+3. 选中任意论文（或打开其 PDF），点右侧边栏的 **Think Like Author** 图标（或右键文献 → `Think Like Author`）即可开始 **分步复盘 (Mode 1)**、**决策闯关 (Mode 2)** 或自由提问；本地桥接会在后台自动启动，后续在 Zotero 内自动更新插件时，界面、桥接和 skill 会通过 `update.json`（带 SHA-256 校验）一并热更新。
+4. **可调对话区与灵活存笔记**：可拖动底部手柄或点击「加高」自由调整对话区高度；支持单条回复、**划选文字（支持选中后直接右键存入）**、勾选多条消息或整段对话，自由新建或追加到论文已有 Zotero 子笔记。
 
-更多配置项、本地访问控制与二次打包方式（`node zotero-plugin/build.mjs`）见 [`zotero-plugin/README.md`](./zotero-plugin/README.md)。
+更多存储路径、配置项、本地访问控制与二次打包方式（`node zotero-plugin/build.mjs`）见 [`zotero-plugin/README.md`](./zotero-plugin/README.md)。
 
 ## 使用
 
