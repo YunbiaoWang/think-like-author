@@ -140,7 +140,7 @@ test('codex installed under a Chinese user folder with spaces answers, with a Ch
   write(path.join(binDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), FAKE_CODEX_JS);
   write(path.join(binDir, 'codex.cmd'), NPM_CMD);
   const bridge = await startBridge('ok', 17431, binDir);
-  assert.equal(bridge.health.version, '0.2.1');
+  assert.match(bridge.health.version, /^\d+\.\d+\.\d+$/);
   assert.equal(bridge.health.backends.codex, true);
 
   const pdf = makePdf('ok');

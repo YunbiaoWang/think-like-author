@@ -83,7 +83,7 @@
   // ---------- Markdown: one parser, two emitters (sidebar DOM / Zotero note HTML) ----------
 
   const INLINE_RE =
-    /(`[^`\n]+`)|(\*\*\*[^*\n]+?\*\*\*)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+    /(`[^`\n]+`)|(\*\*\*[^*\n]+?\*\*\*)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|(\[[^\]\n]{1,400}\]\(https?:\/\/[^\s)]{1,2000}\))/g;
 
   function parseInline(text) {
     const tokens = [];
@@ -123,14 +123,78 @@
   const RE_HEADING = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
   const RE_QUOTE = /^\s*>/;
   const RE_UL = /^\s*[-*+]\s+/;
-  const RE_OL = /^\s*\d+[.)]\s+/;
-  const RE_TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+  const RE_OL = /^\s*\d{1,9}[.)]\s+/;
+  const RE_LIST_ITEM = /^\s*(?:[-*+]|(\d{1,9})[.)])\s+(.*)$/;
+  const RE_TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 
   function splitTableRow(line) {
     let s = line.trim();
     if (s.startsWith("|")) s = s.slice(1);
-    if (s.endsWith("|")) s = s.slice(0, -1);
-    return s.split("|").map((c) => c.trim());
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    // "\|" is a literal pipe inside a cell
+    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  }
+
+  /** A header row followed by a delimiter row with the same number of cells. */
+  function isTableStart(lines, i) {
+    return (
+      lines[i].includes("|") &&
+      i + 1 < lines.length &&
+      RE_TABLE_SEP.test(lines[i + 1]) &&
+      splitTableRow(lines[i]).length === splitTableRow(lines[i + 1]).length
+    );
+  }
+
+  function indentWidth(line) {
+    let n = 0;
+    for (const ch of line) {
+      if (ch === " ") n++;
+      else if (ch === "\t") n += 4;
+      else break;
+    }
+    return n;
+  }
+
+  /**
+   * Parse the list that starts at lines[start]. Items may be separated by blank lines, text
+   * indented under an item continues it, and items indented under an item form a nested list.
+   * Returns the list block and the index of the first line after it.
+   */
+  function parseList(lines, start) {
+    const base = indentWidth(lines[start]);
+    const firstNumber = lines[start].match(RE_LIST_ITEM)[1];
+    const ordered = firstNumber !== undefined;
+    const block = { type: ordered ? "ol" : "ul", start: ordered ? Number(firstNumber) : 1, items: [] };
+    let i = start;
+    while (i < lines.length) {
+      let j = i;
+      while (j < lines.length && !lines[j].trim()) j++;
+      if (j >= lines.length) break;
+      const line = lines[j];
+      const indent = indentWidth(line);
+      const m = line.match(RE_LIST_ITEM);
+      const deeper = indent >= base + 2;
+      // After a blank line, only another item or indented text still belongs to this list
+      if (j > i && !(m ? indent >= base : deeper)) break;
+      if (m && !deeper) {
+        if (indent < base || (m[1] !== undefined) !== ordered) break;
+        block.items.push({ text: m[2], children: [] });
+        i = j + 1;
+      } else if (deeper && block.items.length) {
+        const item = block.items[block.items.length - 1];
+        if (m) {
+          const nested = parseList(lines, j);
+          item.children.push(nested.block);
+          i = nested.next;
+        } else {
+          item.text += "\n" + line.trim();
+          i = j + 1;
+        }
+      } else {
+        break;
+      }
+    }
+    return { block, next: i };
   }
 
   function isBlockStart(lines, i) {
@@ -142,7 +206,7 @@
       RE_QUOTE.test(line) ||
       RE_UL.test(line) ||
       RE_OL.test(line) ||
-      (line.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1]))
+      isTableStart(lines, i)
     );
   }
 
@@ -184,7 +248,7 @@
         continue;
       }
 
-      if (line.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) {
+      if (isTableStart(lines, i)) {
         const header = splitTableRow(line);
         const rows = [];
         i += 2;
@@ -207,21 +271,9 @@
       }
 
       if (RE_UL.test(line) || RE_OL.test(line)) {
-        const ordered = RE_OL.test(line);
-        const re = ordered ? RE_OL : RE_UL;
-        const items = [];
-        while (i < lines.length) {
-          if (re.test(lines[i])) {
-            items.push(lines[i].replace(re, ""));
-          } else if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length) {
-            // Indented continuation or nested item: keep it with the current item
-            items[items.length - 1] += "\n" + lines[i].trim().replace(/^[-*+]\s+/, "· ");
-          } else {
-            break;
-          }
-          i++;
-        }
-        blocks.push({ type: ordered ? "ol" : "ul", items });
+        const list = parseList(lines, i);
+        blocks.push(list.block);
+        i = list.next;
         continue;
       }
 
@@ -270,6 +322,18 @@
     });
   }
 
+  function appendList(doc, parent, block) {
+    const list = el(doc, block.type, "tla-list");
+    if (block.type === "ol" && block.start !== 1) list.setAttribute("start", String(block.start));
+    for (const item of block.items) {
+      const li = el(doc, "li");
+      appendInlineLines(doc, li, item.text.split("\n"));
+      for (const child of item.children) appendList(doc, li, child);
+      list.appendChild(li);
+    }
+    parent.appendChild(list);
+  }
+
   function renderMarkdownToNode(doc, container, mdText) {
     const frag = doc.createDocumentFragment();
     for (const block of parseBlocks(mdText)) {
@@ -289,13 +353,7 @@
         appendInlineLines(doc, bq, block.lines);
         frag.appendChild(bq);
       } else if (block.type === "ul" || block.type === "ol") {
-        const list = el(doc, block.type, "tla-list");
-        for (const item of block.items) {
-          const li = el(doc, "li");
-          appendInlineLines(doc, li, item.split("\n"));
-          list.appendChild(li);
-        }
-        frag.appendChild(list);
+        appendList(doc, frag, block);
       } else if (block.type === "table") {
         const wrap = el(doc, "div", "tla-table-wrap");
         const table = el(doc, "table", "tla-table");
@@ -349,6 +407,14 @@
     return lines.map((line) => inlineToHtml(parseInline(line))).join("<br/>");
   }
 
+  function listToHtml(block) {
+    const items = block.items
+      .map((item) => `<li>${linesToHtml(item.text.split("\n"))}${item.children.map(listToHtml).join("")}</li>`)
+      .join("");
+    const start = block.type === "ol" && block.start !== 1 ? ` start="${block.start}"` : "";
+    return `<${block.type}${start}>${items}</${block.type}>`;
+  }
+
   function markdownToNoteHtml(mdText, noteTitle) {
     const parts = [];
     if (noteTitle) parts.push(`<h1>${escapeHtml(noteTitle)}</h1>`);
@@ -363,8 +429,7 @@
       } else if (block.type === "quote") {
         parts.push(`<blockquote><p>${linesToHtml(block.lines)}</p></blockquote>`);
       } else if (block.type === "ul" || block.type === "ol") {
-        const items = block.items.map((item) => `<li>${linesToHtml(item.split("\n"))}</li>`).join("");
-        parts.push(`<${block.type}>${items}</${block.type}>`);
+        parts.push(listToHtml(block));
       } else if (block.type === "table") {
         const head = block.header.map((c) => `<th>${inlineToHtml(parseInline(c))}</th>`).join("");
         const rows = block.rows
@@ -376,6 +441,57 @@
       }
     }
     return `<div data-schema-version="9">${parts.join("\n")}</div>`;
+  }
+
+  // ---------- Where Node.js may be installed ----------
+
+  function compareVersionNames(a, b) {
+    const pa = a.replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = b.replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+      if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+    }
+    return 0;
+  }
+
+  /**
+   * Folders to look for node in, in order: PATH, then the usual install locations. Zotero
+   * started from the Dock, Finder or a desktop launcher does not see the PATH that ~/.zshrc or
+   * ~/.bashrc sets up, so Homebrew, nvm, fnm, volta and friends are listed explicitly.
+   * `listDir(dir)` resolves to the names inside a folder ([] when it does not exist).
+   */
+  async function nodeCandidateDirs({ isWin, getEnv, home, join, listDir }) {
+    const dirs = (getEnv("PATH") || "").split(isWin ? ";" : ":").map((d) => d.trim().replace(/^"|"$/g, ""));
+    if (isWin) {
+      const localAppData = getEnv("LOCALAPPDATA");
+      for (const base of [getEnv("ProgramFiles"), getEnv("ProgramFiles(x86)"), localAppData && join(localAppData, "Programs")]) {
+        if (base) dirs.push(join(base, "nodejs"));
+      }
+      for (const v of ["NVM_SYMLINK", "NVM_HOME", "VOLTA_HOME", "FNM_MULTISHELL_PATH"]) {
+        if (getEnv(v)) dirs.push(getEnv(v));
+      }
+      return dirs.filter(Boolean);
+    }
+
+    dirs.push("/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/local/bin", "/snap/bin", "/usr/bin");
+    if (home) {
+      dirs.push(join(getEnv("VOLTA_HOME") || join(home, ".volta"), "bin"));
+      const fnmRoots = [getEnv("FNM_DIR"), join(home, ".local", "share", "fnm"), join(home, "Library", "Application Support", "fnm")].filter(Boolean);
+      for (const root of fnmRoots) dirs.push(join(root, "aliases", "default", "bin"));
+      const versioned = [[join(getEnv("NVM_DIR") || join(home, ".nvm"), "versions", "node"), ["bin"]]];
+      for (const root of fnmRoots) versioned.push([join(root, "node-versions"), ["installation", "bin"]]);
+      for (const [root, tail] of versioned) {
+        let names = [];
+        try {
+          names = (await listDir(root)).filter((n) => /^v?\d+\./.test(n));
+        } catch {}
+        // Newest installed version first
+        for (const name of names.sort(compareVersionNames).reverse()) dirs.push(join(root, name, ...tail));
+      }
+      dirs.push(join(home, ".local", "bin"), join(home, "n", "bin"));
+      dirs.push(join(home, ".asdf", "shims"), join(home, ".local", "share", "mise", "shims"), join(home, ".nodenv", "shims"));
+    }
+    return dirs.filter(Boolean);
   }
 
   // ---------- Stylesheet (Zotero design tokens, light & dark) ----------
@@ -681,6 +797,12 @@
       return (getPref("bridgeUrl", DEFAULT_BRIDGE_URL) || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
     },
 
+    /** Port named in the bridgeUrl setting, so an auto-started bridge listens where requests go. */
+    get bridgePort() {
+      const m = /^https?:\/\/[^/:]+:(\d{1,5})(?:\/|$)/i.exec(this.bridgeUrl);
+      return m ? m[1] : "";
+    },
+
     get backend() {
       const val = getPref("backend", "claude");
       return BACKENDS.some(([id]) => id === val) ? val : "claude";
@@ -750,8 +872,13 @@
 
       for (const win of Zotero.getMainWindows()) {
         try {
-          win.document.getElementById(STYLE_ID)?.remove();
-          win.document.querySelector(`link[rel="localization"][href="${FTL_FILE}"]`)?.remove();
+          const doc = win.document;
+          doc.getElementById(STYLE_ID)?.remove();
+          // Zotero drops an unregistered menu from the item context menu only the next time it
+          // builds that menu, and the build fails on an entry whose strings are gone. Take the
+          // entries out before the .ftl link, or right-clicking an item stops working.
+          for (const node of doc.querySelectorAll('[data-l10n-id^="tla-"]')) node.remove();
+          doc.querySelector(`link[rel="localization"][href="${FTL_FILE}"]`)?.remove();
         } catch {}
       }
 
@@ -858,6 +985,10 @@
     async _loadToken(health) {
       const file = health?.tokenFile;
       if (!file) throw new Error("桥接没有提供访问令牌文件，请更新 bridge/server.mjs。");
+      // Whatever answers on the port names this file; only ever read a bridge token file
+      if (PathUtils.filename(file) !== ".bridge-token") {
+        throw new Error(`端口上的服务给出的令牌文件不是 .bridge-token：${file}`);
+      }
       this.bridgeToken = (await IOUtils.readUTF8(file)).trim();
       return this.bridgeToken;
     },
@@ -932,19 +1063,18 @@
       } catch {}
 
       // pathSearch gives up on the first malformed PATH entry, so scan PATH defensively too
-      const env = Services.env;
       const exe = Zotero.isWin ? "node.exe" : "node";
-      const dirs = (env.get("PATH") || "").split(Zotero.isWin ? ";" : ":").map((d) => d.trim().replace(/^"|"$/g, ""));
-      if (Zotero.isWin) {
-        for (const base of [env.get("ProgramFiles"), env.get("ProgramFiles(x86)"), env.get("LOCALAPPDATA") && PathUtils.join(env.get("LOCALAPPDATA"), "Programs")]) {
-          if (base) dirs.push(PathUtils.join(base, "nodejs"));
-        }
-        for (const v of ["NVM_SYMLINK", "NVM_HOME", "VOLTA_HOME", "FNM_MULTISHELL_PATH"]) {
-          if (env.get(v)) dirs.push(env.get(v));
-        }
-      } else {
-        dirs.push("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin");
-      }
+      let home = "";
+      try {
+        home = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
+      } catch {}
+      const dirs = await nodeCandidateDirs({
+        isWin: Zotero.isWin,
+        getEnv: (name) => Services.env.get(name),
+        home,
+        join: (...parts) => PathUtils.join(...parts),
+        listDir: async (dir) => ((await IOUtils.exists(dir)) ? (await IOUtils.getChildren(dir)).map((p) => PathUtils.filename(p)) : []),
+      });
       for (const dir of dirs) {
         if (!dir) continue;
         try {
@@ -1007,12 +1137,22 @@
         this.setBridgeState("starting", "正在启动本地桥接...", null);
         debug(`Starting bridge: ${nodeBin} ${scriptPath}`);
         this.bridgeLogTail = "";
+        const port = this.bridgePort;
         const proc = await Subprocess.call({
           command: nodeBin,
           arguments: [scriptPath],
           workdir: PathUtils.parent(scriptPath),
           stderr: "stdout",
+          environment: port ? { TLA_BRIDGE_PORT: port } : {},
+          environmentAppend: true,
         });
+        if (this.shuttingDown) {
+          // The plugin was disabled while the bridge was starting: do not leave it behind
+          try {
+            await proc.kill(500);
+          } catch {}
+          throw new Error("插件已停用");
+        }
         this.bridgeProc = proc;
 
         // Keep draining the pipe so the bridge can never block on a full buffer
@@ -1483,6 +1623,8 @@
 
     registerMenus() {
       const self = this;
+      // Zotero 7 has no custom menu API; the item pane section works without it
+      if (!Zotero.MenuManager?.registerMenu) return;
 
       const trigger = async (mode, context) => {
         const win = Zotero.getMainWindow();
@@ -2052,7 +2194,9 @@
 
     // Exposed for tests
     _markdownToNoteHtml: markdownToNoteHtml,
+    _renderMarkdownToNode: renderMarkdownToNode,
     _parseBlocks: parseBlocks,
+    _nodeCandidateDirs: nodeCandidateDirs,
   };
 
   Zotero.ThinkLikeAuthor = ThinkLikeAuthor;

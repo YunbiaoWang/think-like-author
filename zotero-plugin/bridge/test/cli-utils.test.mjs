@@ -18,6 +18,9 @@ import {
   quoteForCmd,
   shellSpawnSpec,
   withPathPrepended,
+  withPathAppended,
+  argvPromptFits,
+  versionedNodeBinDirs,
 } from '../cli-utils.mjs';
 
 const IS_WIN = process.platform === 'win32';
@@ -354,6 +357,90 @@ test('quoteForCmd', () => {
   assert.equal(quoteForCmd('C:\\'), '"C:\\\\"');
   assert.equal(quoteForCmd('say "hi"'), '"say ""hi"""');
   assert.equal(quoteForCmd('第一行\r\n  第二行'), '"第一行 第二行"');
+});
+
+test('quoteForCmd keeps percent signs out of the quoted part, where cmd.exe would expand them', () => {
+  assert.equal(quoteForCmd('100% done'), '"100"^%" done"');
+  assert.equal(quoteForCmd('%PATH%'), '""^%"PATH"^%""');
+  // backslashes in front of the inserted quote are doubled, so they stay backslashes
+  assert.equal(quoteForCmd('C:\\dir\\%TEMP%\\x'), '"C:\\dir\\\\"^%"TEMP"^%"\\x"');
+});
+
+test('withPathAppended adds only missing folders, after the existing ones', () => {
+  const env = { PATH: ['/usr/bin', '/bin'].join(path.delimiter) };
+  const out = withPathAppended(env, ['/opt/homebrew/bin', '/bin', '', '/opt/homebrew/bin'], 'linux');
+  assert.equal(out.PATH, ['/usr/bin', '/bin', '/opt/homebrew/bin'].join(path.delimiter));
+  assert.equal(env.PATH, ['/usr/bin', '/bin'].join(path.delimiter));
+  assert.equal(withPathAppended({}, ['/a'], 'linux').PATH, '/a');
+  assert.equal(withPathAppended({ Path: 'C:\\A' }, ['c:\\a', 'C:\\B'], 'win32').Path, ['C:\\A', 'C:\\B'].join(path.delimiter));
+});
+
+test('argvPromptFits follows the command-line limit of each platform', () => {
+  const exe = 'C:\\Users\\张三\\AppData\\Local\\agy\\bin\\agy.exe';
+  assert.equal(argvPromptFits([exe, '-p', '字'.repeat(20000)], { platform: 'win32' }), true);
+  assert.equal(argvPromptFits([exe, '-p', '字'.repeat(33000)], { platform: 'win32' }), false);
+  assert.equal(argvPromptFits([exe, '-p', '字'.repeat(31000)], { platform: 'win32', reserve: 2000 }), false);
+  // every quote costs an extra backslash on the real command line
+  assert.equal(argvPromptFits([exe, '-p', '"'.repeat(17000)], { platform: 'win32' }), false);
+  assert.equal(argvPromptFits(['C:\\x\\agy.cmd', '-p', 'a'.repeat(7000)], { platform: 'win32', viaShell: true }), true);
+  assert.equal(argvPromptFits(['C:\\x\\agy.cmd', '-p', 'a'.repeat(9000)], { platform: 'win32', viaShell: true }), false);
+  assert.equal(argvPromptFits(['C:\\x\\agy.cmd', '-p', '%'.repeat(2500)], { platform: 'win32', viaShell: true }), false);
+  // Linux counts bytes per argument: a Chinese character is three
+  assert.equal(argvPromptFits(['/usr/bin/agy', '-p', '字'.repeat(39000)], { platform: 'linux' }), true);
+  assert.equal(argvPromptFits(['/usr/bin/agy', '-p', '字'.repeat(41000)], { platform: 'linux' }), false);
+  assert.equal(argvPromptFits(['/usr/bin/agy', '-p', 'a'.repeat(100000)], { platform: 'darwin' }), true);
+});
+
+test('real Windows: a command line that argvPromptFits accepts starts, one it refuses would not', winOnly, async () => {
+  const script = write(path.join(tmpDir('argv'), 'len.js'), 'process.stdout.write(String(process.argv[3].length));');
+  const run = (prompt) =>
+    new Promise((resolve) => {
+      try {
+        const child = spawn(process.execPath, [script, '-p', prompt], { windowsHide: true });
+        let out = '';
+        child.stdout.on('data', (d) => (out += d));
+        child.on('error', (err) => resolve(err.code));
+        child.on('close', () => resolve(out));
+      } catch (err) {
+        resolve(err.code);
+      }
+    });
+  // the longest prompt the check lets through, with characters that need escaping
+  let prompt = '"\\'.repeat(3000);
+  while (argvPromptFits([process.execPath, script, '-p', prompt + '字'.repeat(100)])) prompt += '字'.repeat(100);
+  assert.ok(prompt.length > 20000);
+  assert.equal(await run(prompt), String(prompt.length));
+  assert.equal(await run('字'.repeat(40000)), 'ENAMETOOLONG');
+  assert.equal(argvPromptFits([process.execPath, script, '-p', '字'.repeat(40000)]), false);
+});
+
+test('nvm and fnm version folders are searched, newest first', () => {
+  const home = tmpDir('home 张三');
+  for (const v of ['v18.20.4', 'v22.11.0', 'v9.11.2']) fs.mkdirSync(path.join(home, '.nvm', 'versions', 'node', v, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.local', 'share', 'fnm', 'node-versions', 'v20.10.0', 'installation', 'bin'), { recursive: true });
+  write(path.join(home, '.nvm', 'versions', 'node', '.DS_Store'), '');
+  const nvm = (v) => path.join(home, '.nvm', 'versions', 'node', v, 'bin');
+  assert.deepEqual(versionedNodeBinDirs({ env: {}, home }), [
+    nvm('v22.11.0'),
+    nvm('v18.20.4'),
+    nvm('v9.11.2'),
+    path.join(home, '.local', 'share', 'fnm', 'node-versions', 'v20.10.0', 'installation', 'bin'),
+  ]);
+  assert.deepEqual(versionedNodeBinDirs({ env: { NVM_DIR: path.join(home, 'nowhere') }, home: path.join(home, 'nobody') }), []);
+
+  // what a Dock-launched app has on PATH: the search still reaches the shell-profile folders
+  const dirs = searchDirs({ env: { PATH: ['/usr/bin', '/bin'].join(path.delimiter) }, home, platform: 'darwin' });
+  for (const expected of [
+    nvm('v22.11.0'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.claude', 'local'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, 'Library', 'pnpm'),
+    path.join('/opt/homebrew/bin'),
+    path.join('/usr/local/bin'),
+  ]) {
+    assert.ok(dirs.includes(expected), `missing ${expected}`);
+  }
 });
 
 test('withPathPrepended reuses the existing key and does not duplicate', () => {

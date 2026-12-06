@@ -306,16 +306,64 @@ export function searchDirs({ env = process.env, home = os.homedir(), platform = 
     return [...dirs.filter((d) => !isAlias(d)), ...dirs.filter(isAlias)];
   }
 
+  // A GUI app on macOS or Linux starts without the shell profile, so the folders that
+  // ~/.zshrc or ~/.bashrc would put on PATH are listed here
   add(home, '.local', 'bin');
+  add(home, '.claude', 'local');
   add(home, '.npm-global', 'bin');
   add(home, '.bun', 'bin');
+  add(envGet(env, 'VOLTA_HOME'), 'bin');
   add(home, '.volta', 'bin');
+  add(home, '.yarn', 'bin');
   add(envGet(env, 'PNPM_HOME'));
+  add(home, 'Library', 'pnpm');
+  add(home, '.local', 'share', 'pnpm');
+  add(home, '.asdf', 'shims');
+  add(home, '.local', 'share', 'mise', 'shims');
+  for (const dir of versionedNodeBinDirs({ env, home })) add(dir);
   add('/opt/homebrew/bin');
   add('/usr/local/bin');
+  add('/home/linuxbrew/.linuxbrew/bin');
+  add('/opt/local/bin');
+  add('/snap/bin');
   add('/usr/bin');
+  add('/bin');
   add(path.dirname(process.execPath));
   return dirs;
+}
+
+function compareVersionNames(a, b) {
+  const pa = a.replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+/**
+ * bin folders of the Node versions installed by nvm and fnm, newest first. Global npm packages
+ * (and therefore the CLIs) live next to each version's node.
+ */
+export function versionedNodeBinDirs({ env = process.env, home = os.homedir() } = {}) {
+  const roots = [
+    [path.join(envGet(env, 'NVM_DIR') || path.join(home, '.nvm'), 'versions', 'node'), ['bin']],
+    [envGet(env, 'FNM_DIR') && path.join(envGet(env, 'FNM_DIR'), 'node-versions'), ['installation', 'bin']],
+    [path.join(home, '.local', 'share', 'fnm', 'node-versions'), ['installation', 'bin']],
+    [path.join(home, 'Library', 'Application Support', 'fnm', 'node-versions'), ['installation', 'bin']],
+  ];
+  const out = [];
+  for (const [root, tail] of roots) {
+    if (!root) continue;
+    let names;
+    try {
+      names = fs.readdirSync(root).filter((n) => /^v?\d+\./.test(n));
+    } catch {
+      continue;
+    }
+    for (const name of names.sort(compareVersionNames).reverse()) out.push(path.join(root, name, ...tail));
+  }
+  return out;
 }
 
 const WIN_EXTENSIONS = ['.exe', '.com', '.cmd', '.bat', '.ps1', ''];
@@ -385,7 +433,10 @@ export function resolveCli(backend, { env = process.env, home = os.homedir(), pl
 /** Quote one argument for a cmd.exe command line whose target parses arguments the MSVCRT way. */
 export function quoteForCmd(arg) {
   const flat = String(arg).replace(/\s*[\r\n]+\s*/g, ' ');
-  return `"${flat.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1')}"`;
+  const quoted = `"${flat.replace(/(\\*)"/g, '$1$1""').replace(/(\\+)$/, '$1$1')}"`;
+  // cmd.exe expands %NAME% even inside quotes. A percent sign written outside the quotes and
+  // escaped with a caret stays literal, and the target still sees one joined argument.
+  return quoted.replace(/(\\*)%/g, '$1$1"^%"');
 }
 
 /** spawn() parameters that run a .cmd/.bat file with arguments, keeping every path quoted. */
@@ -397,6 +448,43 @@ export function shellSpawnSpec(batchFile, args, env = process.env) {
     args: ['/d', '/s', '/c', `"${line}"`],
     options: { windowsVerbatimArguments: true },
   };
+}
+
+/**
+ * Whether a command line is short enough for the OS to start. Windows allows 32,767 characters
+ * for the whole line (8,191 through cmd.exe); Linux allows 128 KiB for a single argument.
+ * `reserve` leaves room for arguments that are added later.
+ */
+export function argvPromptFits(commandLine, { platform = process.platform, viaShell = false, reserve = 0 } = {}) {
+  const parts = commandLine.map(String);
+  if (platform === 'win32') {
+    if (viaShell) {
+      const line = [`"${parts[0]}"`, ...parts.slice(1).map(quoteForCmd)].join(' ');
+      return line.length + reserve <= 8000;
+    }
+    // CreateProcess quoting: two quotes around each argument, a backslash before each quote,
+    // and backslashes doubled where they precede a quote
+    const length = parts.reduce((n, p) => n + p.length + 3 + (p.match(/["\\]/g) || []).length, 0);
+    return length + reserve <= 32000;
+  }
+  const sizes = parts.map((p) => Buffer.byteLength(p, 'utf8') + 1);
+  return Math.max(...sizes) <= 120000 && sizes.reduce((a, b) => a + b, 0) + reserve <= 200000;
+}
+
+/** Copy of env with `dirs` added at the end of PATH, skipping the ones already there. */
+export function withPathAppended(env, dirs, platform = process.platform) {
+  const out = { ...env };
+  const key = Object.keys(out).find((k) => k.toLowerCase() === 'path') || 'PATH';
+  const fold = (p) => (platform === 'win32' ? p.toLowerCase() : p);
+  const parts = String(out[key] || '').split(path.delimiter).filter(Boolean);
+  const seen = new Set(parts.map(fold));
+  for (const dir of dirs) {
+    if (!dir || seen.has(fold(dir))) continue;
+    seen.add(fold(dir));
+    parts.push(dir);
+  }
+  out[key] = parts.join(path.delimiter);
+  return out;
 }
 
 /** Copy of env with `dir` at the front of PATH, reusing whichever spelling of the key exists. */

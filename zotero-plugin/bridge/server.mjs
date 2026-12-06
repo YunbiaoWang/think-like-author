@@ -17,12 +17,21 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolveCli, shellSpawnSpec, withPathPrepended, LineDecoder, TailBuffer } from './cli-utils.mjs';
+import {
+  resolveCli,
+  searchDirs,
+  shellSpawnSpec,
+  withPathPrepended,
+  withPathAppended,
+  argvPromptFits,
+  LineDecoder,
+  TailBuffer,
+} from './cli-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
@@ -42,16 +51,42 @@ function log(...args) {
 
 // ---------- Session Store ----------
 
+/** Keep only well-formed sessions, so a hand-edited or damaged file cannot break a later turn. */
+function sanitizeSessions(parsed) {
+  const out = Object.create(null);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+  for (const [key, s] of Object.entries(parsed)) {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+    const messages = (Array.isArray(s.messages) ? s.messages : []).filter(
+      (m) => m && typeof m === 'object' && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant'),
+    );
+    out[key] = {
+      itemKey: s.itemKey,
+      backend: s.backend,
+      sessionId: typeof s.sessionId === 'string' && s.sessionId ? s.sessionId : null,
+      messages,
+      updatedAt: Number(s.updatedAt) || Date.now(),
+    };
+  }
+  return out;
+}
+
 function loadSessions() {
+  let raw = '';
   try {
-    if (fs.existsSync(SESSIONS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    }
+    if (fs.existsSync(SESSIONS_FILE)) raw = fs.readFileSync(SESSIONS_FILE, 'utf8').replace(/^\uFEFF/, '');
+    if (raw.trim()) return sanitizeSessions(JSON.parse(raw));
   } catch (err) {
     log('Failed to read sessions.json:', err.message);
+    if (raw.trim()) {
+      // The next save rewrites sessions.json, so set the unreadable file aside first
+      try {
+        fs.writeFileSync(`${SESSIONS_FILE}.corrupt`, raw, 'utf8');
+        log(`Kept the unreadable file as ${SESSIONS_FILE}.corrupt`);
+      } catch {}
+    }
   }
-  return {};
+  return Object.create(null);
 }
 
 const sessions = loadSessions();
@@ -120,7 +155,7 @@ function resolveBackendBinary(backend) {
 
 // ---------- Prompt Construction ----------
 
-function buildPrompt({ title, authors, year, pdfPath, abstract, mode, message, fullContext, history }) {
+function buildPrompt({ title, authors, year, pdfPath, abstract, mode, message, fullContext, history, historyMessages = 8, historyChars = 4000 }) {
   if (!fullContext) {
     return (message || '').trim() || '继续';
   }
@@ -177,11 +212,11 @@ function buildPrompt({ title, authors, year, pdfPath, abstract, mode, message, f
     '',
     ...metaLines,
   ];
-  if (history && history.length) {
+  if (history && history.length && historyMessages > 0) {
     lines.push('', '我们之前围绕这篇论文的对话记录如下，请在此基础上继续：');
-    for (const m of history.slice(-8)) {
+    for (const m of history.slice(-historyMessages)) {
       const who = m.role === 'user' ? '我' : '你';
-      lines.push(`【${who}】${String(m.content).slice(0, 4000)}`);
+      lines.push(`【${who}】${String(m.content).slice(0, historyChars)}`);
     }
   }
   lines.push('', `我的问题：${(message || '请用作者视角简明介绍这篇论文的核心思路。').trim()}`);
@@ -218,7 +253,12 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
 
   // Clean env so the CLIs don't think they run nested inside another agent session.
   // The bridge's own node goes first on PATH for shims and CLIs that call `node`.
-  const env = withPathPrepended(process.env, path.dirname(process.execPath));
+  let env = withPathPrepended(process.env, path.dirname(process.execPath));
+  if (!IS_WIN) {
+    // Started from a GUI app, PATH lacks the shell profile's folders (Homebrew, nvm, ~/.local/bin),
+    // which the CLI needs for its own tools
+    env = withPathAppended(env, searchDirs({ env }).filter((d) => fs.existsSync(d)));
+  }
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
 
@@ -243,6 +283,15 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
     if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
     if (sessionId) args.push('--resume', sessionId);
     args.push('-p', prompt);
+    // agy takes the prompt as a command-line argument, which the OS limits in length
+    const commandLine = [bin.cmd, ...bin.prefixArgs, ...args];
+    if (!argvPromptFits(commandLine, { viaShell: bin.viaShell })) {
+      onError(
+        `这条消息太长（${prompt.length} 个字符），超出了系统对 agy 命令行参数的长度上限。请把消息缩短后重试，或在侧边栏切换到 Claude Code / Codex 后端。`,
+        { tooLong: true },
+      );
+      return null;
+    }
   } else if (backend === 'codex') {
     if (sessionId) {
       args = ['exec', 'resume', sessionId, '--skip-git-repo-check', '--json', '-'];
@@ -282,6 +331,7 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
   let fallbackResult = '';
   let capturedSessionId = sessionId || null;
   let finished = false;
+  let lastCliError = '';
 
   function fail(msg) {
     if (finished) return;
@@ -397,7 +447,11 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
           const inner = JSON.parse(msg);
           msg = inner?.error?.message || inner?.message || msg;
         } catch {}
-        fail(`Codex：${msg}`);
+        // `error` also announces reconnect attempts that Codex recovers from by itself; only
+        // `turn.failed` ends the turn
+        lastCliError = `Codex：${msg}`;
+        if (obj.type === 'turn.failed') fail(lastCliError);
+        else onStatus(`Codex：${String(msg).slice(0, 120)}`);
       }
     }
   }
@@ -421,7 +475,7 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
 
     const finalText = (accumulated || fallbackResult || '').trim();
     if (!finalText) {
-      const errDetail = (stderrTail.text().trim() || stdoutNoise.trim()).slice(-600);
+      const errDetail = lastCliError || (stderrTail.text().trim() || stdoutNoise.trim()).slice(-600);
       if (sawJson) {
         fail(errDetail || `${backend} 未返回内容（退出码 ${code}）`);
       } else {
@@ -472,13 +526,24 @@ function readJsonBody(req) {
       if (rejected) return;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
-        resolve(raw ? JSON.parse(raw) : {});
+        const parsed = raw.trim() ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new Error('JSON body must be an object'));
+          return;
+        }
+        resolve(parsed);
       } catch {
         reject(new Error('Invalid JSON body'));
       }
     });
     req.on('error', reject);
   });
+}
+
+/** Text field of a request body: strings and numbers only, anything else counts as absent. */
+function textField(value) {
+  if (typeof value === 'string') return value;
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
 }
 
 function writeSse(res, event, data) {
@@ -498,9 +563,10 @@ function originAllowed(req) {
 }
 
 function tokenOk(req) {
-  const given = String(req.headers['x-tla-token'] || '');
-  if (given.length !== TOKEN.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(TOKEN));
+  // Compared as bytes: timingSafeEqual throws when the two byte lengths differ
+  const given = Buffer.from(String(req.headers['x-tla-token'] || ''), 'utf8');
+  const expected = Buffer.from(TOKEN, 'utf8');
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
 // ---------- Active Runs ----------
@@ -517,7 +583,7 @@ function cancelRun(key) {
 
 // ---------- HTTP Server ----------
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   let url;
   try {
     url = new URL(req.url, `http://${HOST}:${PORT}`);
@@ -566,7 +632,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/session/reset') {
     try {
       const body = await readJsonBody(req);
-      const key = sessionKey(body.itemKey, body.backend);
+      const key = sessionKey(textField(body.itemKey), textField(body.backend));
       cancelRun(key);
       delete sessions[key];
       saveSessions();
@@ -593,7 +659,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     const { backends, defaultBackend } = detectBackends();
-    const backend = body.backend || defaultBackend;
+    const backend = textField(body.backend) || defaultBackend;
+    if (backend && !BACKENDS.includes(backend)) {
+      return sendJson(res, 400, { ok: false, error: `未知的后端：${backend.slice(0, 40)}` });
+    }
     if (!backend || !backends[backend]) {
       const refreshed = detectBackends(true);
       if (!backend || !refreshed.backends[backend]) {
@@ -606,8 +675,16 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    const itemKey = body.itemKey || 'default';
-    const mode = body.mode || 'ask';
+    const itemKey = textField(body.itemKey) || 'default';
+    const mode = textField(body.mode) || 'ask';
+    const message = textField(body.message);
+    // A PDF that is not on disk (not downloaded yet, or moved) is treated as no PDF
+    let pdfPath = textField(body.pdfPath);
+    try {
+      if (pdfPath && !fs.statSync(pdfPath).isFile()) pdfPath = '';
+    } catch {
+      pdfPath = '';
+    }
     const key = sessionKey(itemKey, backend);
 
     cancelRun(key);
@@ -621,24 +698,42 @@ const server = http.createServer(async (req, res) => {
     const priorMessages = prior?.messages || [];
 
     const userDisplayText = (() => {
-      if (body.message && String(body.message).trim()) return String(body.message).trim();
+      if (message.trim()) return message.trim();
       if (mode === 'mode1') return '开始分步复盘（Mode 1）';
       if (mode === 'mode1_full') return '一次讲完这篇论文（Mode 1 全文）';
       if (mode === 'mode2') return '开始决策闯关（Mode 2）';
       return '请介绍这篇论文的核心研究逻辑';
     })();
 
-    const promptFor = (resumeId) => buildPrompt({
-      title: body.title,
-      authors: body.authors,
-      year: body.year,
-      pdfPath: body.pdfPath,
-      abstract: body.abstract,
+    const promptWith = (resumeId, historyBudget) => buildPrompt({
+      title: textField(body.title),
+      authors: textField(body.authors),
+      year: textField(body.year),
+      pdfPath,
+      abstract: textField(body.abstract),
       mode,
-      message: body.message,
+      message,
       fullContext: !resumeId || mode !== 'ask',
       history: resumeId ? null : priorMessages,
+      ...historyBudget,
     });
+    const promptFor = (resumeId) => {
+      let prompt = promptWith(resumeId);
+      if (backend !== 'agy') return prompt;
+      // agy receives the prompt on its command line: shorten the recap until it fits
+      const bin = resolveBackendBinary(backend);
+      const fits = (p) => argvPromptFits([bin?.cmd || backend, '-p', p], { viaShell: bin?.viaShell, reserve: 2000 });
+      for (const budget of [
+        { historyMessages: 6, historyChars: 2000 },
+        { historyMessages: 4, historyChars: 1000 },
+        { historyMessages: 2, historyChars: 500 },
+        { historyMessages: 0 },
+      ]) {
+        if (fits(prompt)) break;
+        prompt = promptWith(resumeId, budget);
+      }
+      return prompt;
+    };
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -657,20 +752,25 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
     }, HEARTBEAT_MS);
 
-    const run = {
-      cancel() {
-        clientGone = true;
-        killTree(child);
-      },
-    };
-    activeRuns.set(key, run);
-
     const finish = () => {
       settled = true;
       clearInterval(heartbeat);
       if (activeRuns.get(key) === run) activeRuns.delete(key);
       if (!res.writableEnded) res.end();
     };
+
+    const run = {
+      // A newer request or a reset for the same paper took over: end this stream too, so its
+      // client is not left waiting on heartbeats
+      cancel() {
+        if (settled) return;
+        clientGone = true;
+        killTree(child);
+        writeSse(res, 'error', { message: '这一轮已被同一篇论文的新请求或「新对话」中断。' });
+        finish();
+      },
+    };
+    activeRuns.set(key, run);
 
     res.on('close', () => {
       if (settled) return;
@@ -686,7 +786,7 @@ const server = http.createServer(async (req, res) => {
       child = spawnCliTurn({
         backend,
         prompt: promptFor(resumeId),
-        pdfPath: body.pdfPath,
+        pdfPath,
         sessionId: resumeId,
         onStatus: (text) => writeSse(res, 'status', { text }),
         onSessionId: (id) => {
@@ -709,11 +809,11 @@ const server = http.createServer(async (req, res) => {
           writeSse(res, 'done', { fullText, sessionId: sess.sessionId });
           finish();
         },
-        onError: (msg) => {
+        onError: (msg, info) => {
           if (clientGone) return;
           // The stored CLI session can disappear (cleared history, interrupted first turn).
           // Start over once with the full paper context and a recap of the saved conversation.
-          if (resumeId && !isRetry && !emittedText) {
+          if (resumeId && !isRetry && !emittedText && !info?.tooLong) {
             log(`Resume of ${backend} session failed (${String(msg).slice(0, 120)}), retrying with full context`);
             writeSse(res, 'status', { text: '原会话已失效，正在带上论文上下文重新开始...' });
             const sess = sessions[key];
@@ -734,6 +834,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   sendJson(res, 404, { ok: false, error: 'Not found' });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch((err) => {
+    // Every request gets an answer, even when handling it throws
+    log(`Request ${req.method} ${req.url} failed:`, err?.stack || err);
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Internal bridge error' });
+    else if (!res.writableEnded) res.end();
+  });
 });
 
 server.on('error', (err) => {
