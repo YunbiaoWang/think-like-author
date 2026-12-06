@@ -124,6 +124,17 @@ git clone https://github.com/YunbiaoWang/think-like-author .agents/skills/think-
 读一下 think-like-author/SKILL.md，按它的流程处理这篇论文：<PDF 路径、arXiv 链接或粘贴的正文>
 ```
 
+### Zotero 插件（Zotero 7–10，可选）
+
+如果你想直接在 Zotero 文献面板或 PDF 阅读器右侧栏里调用本机 **Claude Code / Antigravity (`agy`) / Codex** CLI 拆解当前论文，并一键把复盘存为 Zotero 子笔记（需要本机装有 Node.js 18+ 且至少登录了一个上述 CLI）：
+
+1. 先按上面的命令把本仓库克隆到任一默认 skills 目录（例如 `~/.agents/skills/think-like-author` 或 `~/.claude/skills/think-like-author`），插件会自动定位 `SKILL.md` 和本地桥接脚本。
+2. 打开 Zotero，进入 **工具 → 插件**，点右上角齿轮，选择 **从文件安装插件...**。
+3. 选中仓库里的 [`zotero-plugin/dist/think-like-author-zotero.xpi`](./zotero-plugin/dist/think-like-author-zotero.xpi)。
+4. 选中任意论文（或打开其 PDF），点右侧边栏的 **Think Like Author** 图标（或右键文献 → `Think Like Author`）即可开始 **分步复盘 (Mode 1)**、**决策闯关 (Mode 2)** 或自由提问；本地桥接会在首次提问时自动在后台拉起，任意回复或整段对话都可一键写入该论文的 Zotero 子笔记。
+
+更多配置项、本地访问控制与二次打包方式（`node zotero-plugin/build.mjs`）见 [`zotero-plugin/README.md`](./zotero-plugin/README.md)。
+
 ## 使用
 
 ```text
@@ -153,6 +164,7 @@ git clone https://github.com/YunbiaoWang/think-like-author .agents/skills/think-
 ```text
 SKILL.md                     入口流程：全文与图表读入、选视角、审计、共享铁律、模式路由
 references/                  三类论文分析视角，外加模式一（分步复盘）与模式二（互动闯关）协议
+zotero-plugin/               Zotero 7–10 侧边栏插件（含 .xpi 安装包）与零依赖本地 CLI 桥接服务
 examples/                    基于开放获取论文的完整示例
 assets/                      README 中英文可视化图示
 ```

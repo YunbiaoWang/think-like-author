@@ -162,6 +162,17 @@ your tool's configured skills folder). The skill needs `SKILL.md` and
 Read think-like-author/SKILL.md and follow it on this paper: <PDF path, arXiv link, or pasted text>
 ```
 
+### Zotero Plugin (Zotero 7–10, optional)
+
+Read papers and save walkthroughs as Zotero child notes directly inside Zotero's library pane and PDF reader sidebar using your local **Claude Code**, **Antigravity (`agy`)**, or **Codex** CLI (requires Node.js 18+ and at least one CLI logged in):
+
+1. Clone this repository into one of the standard skill folders above (e.g., `~/.agents/skills/think-like-author` or `~/.claude/skills/think-like-author`) so the plugin auto-locates both the skill and `zotero-plugin/bridge/server.mjs`.
+2. In Zotero, open **Tools → Plugins**, click the gear icon, and choose **Install Plugin From File...**.
+3. Select [`zotero-plugin/dist/think-like-author-zotero.xpi`](./zotero-plugin/dist/think-like-author-zotero.xpi).
+4. Select any paper (or open its PDF), click the **Think Like Author** icon in the right sidebar (or right-click the item → *Think Like Author*), and start **Mode 1**, **Mode 2**, or freeform Q&A. The local bridge starts automatically in the background, and any reply or full conversation can be saved as a Zotero child note in one click.
+
+See [`zotero-plugin/README.md`](./zotero-plugin/README.md) for configuration options, security details, and rebuilding from source (`node zotero-plugin/build.mjs`).
+
 ## Use
 
 ```text
@@ -200,6 +211,7 @@ summary, a Mode 1 excerpt, and one full Mode 2 turn. A sample from Mode 1:
 ```text
 SKILL.md                     entry workflow: text & figure intake, lens, audit, grounding rules, mode routing
 references/                  three paper-type lenses, plus Mode 1 (walkthrough) and Mode 2 (sparring) protocols
+zotero-plugin/               Zotero 7–10 sidebar plugin (.xpi) + zero-dependency local CLI bridge
 examples/                    worked example on an open-access paper
 assets/                      README overview visuals (English and Chinese)
 ```

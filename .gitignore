@@ -8,3 +8,5 @@ promo/
 *.srt
 .DS_Store
 Thumbs.db
+zotero-plugin/bridge/.bridge-token
+zotero-plugin/bridge/sessions.json
