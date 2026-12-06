@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Think Like Author",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Read papers inside Zotero from the author's decision chain via your local AI CLI (Claude Code / Antigravity / Codex) and save walkthroughs as Zotero notes.",
   "author": "YunbiaoWang",
   "homepage_url": "https://github.com/YunbiaoWang/think-like-author",

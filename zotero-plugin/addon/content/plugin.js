@@ -546,6 +546,141 @@
     return blocks;
   }
 
+  // --- Collapsible Sources & Notes / footnote sections (sidebar view only; note HTML stays expanded)
+
+  const RE_FOOTNOTE_TITLE =
+    /^(?:(?:本步|本轮|本节|全文|参考|主要)?(?:出处(?:与精确数据|核对|及精确数据|及数据|与数据|说明)?|脚注(?:与出处|说明)?|精确数据与出处)(?:\s*[（(][^）)]{1,30}[）)])?|sources?\s*(?:&|and)\s*notes?(?:\s*[（(][^）)]{1,30}[）)])?|footnotes?(?:\s*(?:&|and)\s*sources?)?)$/i;
+  const RE_FOOTNOTE_INLINE =
+    /^((?:本步|本轮|本节|全文|参考|主要)?(?:出处(?:与精确数据|核对|及精确数据|及数据|与数据|说明)?|脚注(?:与出处|说明)?|精确数据与出处)(?:\s*[（(][^）)]{1,30}[）)])?|sources?\s*(?:&|and)\s*notes?(?:\s*[（(][^）)]{1,30}[）)])?|footnotes?)\s*[:：]\s*(.+)$/i;
+  const RE_FOOTNOTE_ITEM_START =
+    /^(?:[¹²³⁴⁵⁶⁷⁸⁹⁰]+|\[\^?\d+\]:?|\(\d+\)|（\d+）|\d+[.、)）]|[-*•]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰\[]|(?:注|说明|Note|Source)\s*[:：])/i;
+
+  function stripInlineWrappers(text) {
+    let s = String(text ?? "").trim();
+    // Repeatedly peel matched outer ** / * / __ / _ / ` pairs
+    for (let k = 0; k < 4; k++) {
+      const next = s
+        .replace(/^(\*{1,3})(.+?)\1$/, "$2")
+        .replace(/^(_{1,2})(.+?)\1$/, "$2")
+        .replace(/^`(.+?)`$/, "$1")
+        .trim();
+      if (next === s) break;
+      s = next;
+    }
+    return s;
+  }
+
+  function matchFootnoteHeader(block) {
+    if (!block) return null;
+    if (block.type === "h") {
+      const clean = stripInlineWrappers(block.text).replace(/[:：]\s*$/, "").trim();
+      return RE_FOOTNOTE_TITLE.test(clean) ? { label: clean, inlineLines: [] } : null;
+    }
+    if (block.type === "p" && block.lines.length) {
+      const firstClean = stripInlineWrappers(block.lines[0]);
+      const titleClean = firstClean.replace(/[:：]\s*$/, "").trim();
+      if (RE_FOOTNOTE_TITLE.test(titleClean)) {
+        return { label: titleClean, inlineLines: block.lines.slice(1) };
+      }
+      // Also handle "**出处**：¹ ..." or "**本步出处与精确数据：** ¹ ..." where only the label is wrapped
+      const prefixClean = firstClean
+        .replace(/^(\*{1,3}|_{1,2})([^*\n_]+?)\1\s*([:：])/, "$2$3")
+        .replace(/^(\*{1,3}|_{1,2})([^*\n_]+?[:：])\s*\1/, "$2");
+      const inline = RE_FOOTNOTE_INLINE.exec(prefixClean);
+      if (inline) {
+        return { label: inline[1].trim(), inlineLines: [inline[2].trim(), ...block.lines.slice(1)] };
+      }
+    }
+    return null;
+  }
+
+  function isFootnoteBodyStart(block) {
+    if (!block) return false;
+    if (block.type === "ul" || block.type === "ol") return true;
+    if (block.type === "p" && block.lines.length) {
+      return RE_FOOTNOTE_ITEM_START.test(stripInlineWrappers(block.lines[0]));
+    }
+    return false;
+  }
+
+  function countFootnoteItems(blocks) {
+    let count = 0;
+    for (const b of blocks) {
+      if (b.type === "ul" || b.type === "ol") {
+        count += b.items.length;
+      } else if (b.type === "p") {
+        let lineHits = 0;
+        for (const line of b.lines) {
+          const clean = stripInlineWrappers(line);
+          if (RE_FOOTNOTE_ITEM_START.test(clean)) {
+            // Single-line compact footnotes separated by " · " with superscripts (e.g. `¹ Sec. 1 · ² Table 2`)
+            const supHits = clean.match(/(?:^|[·•|]\s*`?)[¹²³⁴⁵⁶⁷⁸⁹⁰]+/g);
+            lineHits += supHits && supHits.length > 1 ? supHits.length : 1;
+          }
+        }
+        count += lineHits;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Fold "本步出处与精确数据" / "Sources & Notes" footnote blocks into collapsible sections for
+   * the sidebar view while leaving pause cues ("回复「继续」...") and later steps visible outside.
+   */
+  function groupCollapsibleBlocks(blocks) {
+    const out = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const header = matchFootnoteHeader(blocks[i]);
+      if (!header) {
+        out.push(blocks[i]);
+        continue;
+      }
+
+      const children = [];
+      let sawFootnoteItem = false;
+      if (header.inlineLines.length) {
+        const inlineBlock = { type: "p", lines: header.inlineLines };
+        children.push(inlineBlock);
+        sawFootnoteItem = isFootnoteBodyStart(inlineBlock);
+      }
+
+      let j = i + 1;
+      let consumedClosingHr = false;
+      while (j < blocks.length) {
+        const b = blocks[j];
+        if (b.type === "hr") {
+          consumedClosingHr = true;
+          j++;
+          break;
+        }
+        if (b.type === "h") break;
+        if (sawFootnoteItem && b.type === "p" && !isFootnoteBodyStart(b)) break;
+        if (children.length && (children[children.length - 1].type === "ul" || children[children.length - 1].type === "ol") && b.type === "p" && !isFootnoteBodyStart(b)) {
+          break;
+        }
+        if (isFootnoteBodyStart(b)) sawFootnoteItem = true;
+        children.push(b);
+        j++;
+      }
+
+      if (!children.length) {
+        out.push(blocks[i]);
+        continue;
+      }
+
+      // A divider right before the fold is redundant once the footnotes sit inside a bordered box
+      if (out.length && out[out.length - 1].type === "hr") out.pop();
+
+      const count = countFootnoteItems(children);
+      const isEn = /^[A-Za-z]/.test(header.label) && !/[\u4e00-\u9fff]/.test(header.label);
+      const summary = count > 0 ? (isEn ? `${header.label} (${count})` : `${header.label}（${count} 条）`) : header.label;
+      out.push({ type: "fold", label: header.label, summary, count, isEn, children });
+      i = j - 1;
+    }
+    return out;
+  }
+
   // --- DOM emitter
 
   function appendInline(doc, parent, tokens) {
@@ -587,26 +722,35 @@
     parent.appendChild(list);
   }
 
-  function renderMarkdownToNode(doc, container, mdText) {
-    const frag = doc.createDocumentFragment();
-    for (const block of parseBlocks(mdText)) {
-      if (block.type === "code") {
+  function appendBlocksToDom(doc, parent, blocks) {
+    for (const block of blocks) {
+      if (block.type === "fold") {
+        const details = el(doc, "details", "tla-fold");
+        const summary = el(doc, "summary", "tla-fold-summary");
+        summary.appendChild(el(doc, "span", "tla-fold-label", block.summary));
+        summary.appendChild(el(doc, "span", "tla-fold-hint", block.isEn ? "Click to expand" : "点击展开核对"));
+        const body = el(doc, "div", "tla-fold-body");
+        appendBlocksToDom(doc, body, block.children);
+        details.appendChild(summary);
+        details.appendChild(body);
+        parent.appendChild(details);
+      } else if (block.type === "code") {
         const pre = el(doc, "pre", "tla-code-block");
         pre.appendChild(el(doc, "code", null, block.text));
-        frag.appendChild(pre);
+        parent.appendChild(pre);
       } else if (block.type === "hr") {
-        frag.appendChild(el(doc, "hr", "tla-hr"));
+        parent.appendChild(el(doc, "hr", "tla-hr"));
       } else if (block.type === "h") {
         const h = el(doc, "div", `tla-h tla-h${Math.min(block.level, 4)}`);
         h.setAttribute("role", "heading");
         appendInline(doc, h, parseInline(block.text));
-        frag.appendChild(h);
+        parent.appendChild(h);
       } else if (block.type === "quote") {
         const bq = el(doc, "blockquote", "tla-quote");
         appendInlineLines(doc, bq, block.lines);
-        frag.appendChild(bq);
+        parent.appendChild(bq);
       } else if (block.type === "ul" || block.type === "ol") {
-        appendList(doc, frag, block);
+        appendList(doc, parent, block);
       } else if (block.type === "table") {
         const wrap = el(doc, "div", "tla-table-wrap");
         const table = el(doc, "table", "tla-table");
@@ -631,13 +775,18 @@
         }
         table.appendChild(tbody);
         wrap.appendChild(table);
-        frag.appendChild(wrap);
+        parent.appendChild(wrap);
       } else {
         const p = el(doc, "p", "tla-p");
         appendInlineLines(doc, p, block.lines);
-        frag.appendChild(p);
+        parent.appendChild(p);
       }
     }
+  }
+
+  function renderMarkdownToNode(doc, container, mdText) {
+    const frag = doc.createDocumentFragment();
+    appendBlocksToDom(doc, frag, groupCollapsibleBlocks(parseBlocks(mdText)));
     container.replaceChildren(frag);
   }
 
@@ -1223,6 +1372,48 @@
   white-space: pre;
 }
 .tla-hr { border: none; border-top: 1px solid var(--tla-border); margin: 8px 0; }
+.tla-fold {
+  margin: 8px 0;
+  border: 1px solid var(--tla-border);
+  border-radius: 6px;
+  background: var(--tla-soft);
+}
+.tla-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 0.88em;
+  color: var(--tla-muted);
+  cursor: pointer;
+  list-style: none;
+  -moz-user-select: none;
+  user-select: none;
+}
+.tla-fold-summary::-webkit-details-marker { display: none; }
+.tla-fold-summary::marker { content: ""; }
+.tla-fold-summary::before {
+  content: "▸";
+  flex: 0 0 auto;
+  font-size: 0.9em;
+  color: var(--tla-accent);
+  transition: transform 0.12s;
+}
+.tla-fold[open] > .tla-fold-summary::before { transform: rotate(90deg); }
+.tla-fold-summary:hover { color: var(--fill-primary, inherit); }
+.tla-fold-label { font-weight: 600; flex: 1 1 auto; min-width: 0; }
+.tla-fold-hint { font-size: 0.88em; opacity: 0.78; white-space: nowrap; }
+.tla-fold[open] > .tla-fold-summary .tla-fold-hint { display: none; }
+.tla-fold-body {
+  padding: 6px 9px 7px 9px;
+  border-top: 1px solid var(--tla-border);
+  font-size: 0.9em;
+  color: var(--tla-muted);
+  -moz-user-select: text;
+  user-select: text;
+}
+.tla-fold-body > :first-child { margin-top: 0; }
+.tla-fold-body > :last-child { margin-bottom: 0; }
 .tla-link { color: var(--tla-accent); text-decoration: underline; cursor: pointer; }
 .tla-table-wrap { overflow-x: auto; margin: 6px 0; }
 .tla-table { border-collapse: collapse; font-size: 0.92em; }
@@ -4025,6 +4216,7 @@
     _sortNoteTargets: sortNoteTargets,
     _renderMarkdownToNode: renderMarkdownToNode,
     _parseBlocks: parseBlocks,
+    _groupCollapsibleBlocks: groupCollapsibleBlocks,
     _nodeCandidateDirs: nodeCandidateDirs,
     _parseRuntimeManifest: parseRuntimeManifest,
     _syncRuntime: syncRuntime,

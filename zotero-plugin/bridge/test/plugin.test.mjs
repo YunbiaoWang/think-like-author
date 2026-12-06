@@ -108,7 +108,7 @@ test('note HTML contains only the tags the emitter writes, with every angle brac
 
 test('the sidebar renderer builds text nodes only: no hostile element or attribute is created', () => {
   const tree = renderToTree(HOSTILE);
-  const allowedTags = new Set(['div', 'p', 'br', 'hr', 'strong', 'em', 'code', 'pre', 'span', 'blockquote', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td']);
+  const allowedTags = new Set(['div', 'p', 'br', 'hr', 'strong', 'em', 'code', 'pre', 'span', 'blockquote', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'details', 'summary']);
   const texts = [];
   walk(tree, (n) => {
     if (n.text !== undefined) return texts.push(n.text);
@@ -505,4 +505,107 @@ test('recommended cards: assemble into structured Markdown, safe note HTML and c
     plugin._recommendedCardsLabel([{ title: '这是一个非常长非常长非常长非常长超过二十二个字的标题', markdown: 'x' }]),
     '推荐笔记：这是一个非常长非常长非常长非常长超过二十二…',
   );
+});
+
+// ---------- Collapsible Sources & Notes / footnote sections ----------
+
+test('collapsible footnotes: folds bold 本步出处与精确数据 block and keeps the pause cue outside', () => {
+  const md = [
+    '说明：下文的“我”是依据论文文本重建的研究思路，并非作者原话。',
+    '',
+    '## 第 1 步 / 共 4 步：念头怎么冒出来的',
+    '',
+    '正文核心逻辑。¹',
+    '',
+    '---',
+    '',
+    '**本步出处与精确数据**',
+    '',
+    '¹ Sec. 1, pp. 1–2；Fig. 1 画出三阶段演变。',
+    '',
+    '² Sec. 1, p. 2。原文批评静态风格。',
+    '',
+    '³ Sec. 2.3, p. 3：p < 0.001。',
+    '',
+    '---',
+    '',
+    '这一步有想追问的地方可以直接问；回复「继续」进入第 2 步。',
+  ].join('\n');
+
+  const grouped = plugin._groupCollapsibleBlocks(plugin._parseBlocks(md));
+  assert.deepEqual(
+    Array.from(grouped, (b) => b.type),
+    ['p', 'h', 'p', 'fold', 'p'],
+    'leading/closing hr absorbed around fold; disclaimer and pause cue stay visible',
+  );
+  assert.equal(grouped[3].summary, '本步出处与精确数据（3 条）');
+  assert.equal(grouped[3].children.length, 3);
+  assert.match(grouped[4].lines[0], /回复「继续」/);
+
+  // Sidebar DOM uses collapsed <details><summary> with safe text nodes only
+  const tree = renderToTree(md);
+  const details = tree.children.find((n) => n.tag === 'details');
+  assert.ok(details, 'renders <details>');
+  assert.equal(details.children[0].tag, 'summary');
+  assert.ok(outline(details.children[0]).includes('本步出处与精确数据（3 条）'));
+  assert.equal(details.children[1].children.length, 3);
+
+  // Zotero note HTML stays expanded (Zotero's note editor does not render <details>)
+  const html = noteHtml(md);
+  assert.ok(!html.includes('<details'));
+  assert.ok(html.includes('本步出处与精确数据'));
+  assert.ok(html.includes('Sec. 1, pp. 1–2'));
+});
+
+test('collapsible footnotes: handles headings, English Sources & Notes, inline footnotes, lists, and no-hr pause cues', () => {
+  // 1) English heading + list + trailing cue without closing ---
+  const en = [
+    'Main argument here.¹',
+    '',
+    '### Sources & Notes',
+    '',
+    '- ¹ Sec. 3.4, p. 6',
+    '- ² Table 6, p. 12',
+    '',
+    'Reply "continue" for Step 2.',
+  ].join('\n');
+  const gEn = plugin._groupCollapsibleBlocks(plugin._parseBlocks(en));
+  assert.deepEqual(Array.from(gEn, (b) => b.type), ['p', 'fold', 'p']);
+  assert.equal(gEn[1].summary, 'Sources & Notes (2)');
+  assert.equal(gEn[1].isEn, true);
+  assert.match(gEn[2].lines[0], /Reply "continue"/);
+
+  // 2) Single-line inline footnote with bold prefix and middle-dot separators
+  const inline = '核心结论。\n\n**出处**：¹ Table 6, p. 12 · ² Sec. 3.4, p. 6 · ³ Fig. 2';
+  const gInline = plugin._groupCollapsibleBlocks(plugin._parseBlocks(inline));
+  assert.deepEqual(Array.from(gInline, (b) => b.type), ['p', 'fold']);
+  assert.equal(gInline[1].summary, '出处（3 条）');
+
+  // 3) Multiple steps in one-shot walkthrough fold separately and stop at next heading
+  const multi = [
+    '## 第 1 步',
+    '段落一。¹',
+    '**本步出处与精确数据**',
+    '¹ Sec. 1',
+    '## 第 2 步',
+    '段落二。¹',
+    '### 本步出处与精确数据',
+    '¹ Sec. 2',
+    '² Table 1',
+    '想试试闯关模式吗？',
+  ].join('\n\n');
+  const gMulti = plugin._groupCollapsibleBlocks(plugin._parseBlocks(multi));
+  assert.deepEqual(Array.from(gMulti, (b) => b.type), ['h', 'p', 'fold', 'h', 'p', 'fold', 'p']);
+  assert.equal(gMulti[2].summary, '本步出处与精确数据（1 条）');
+  assert.equal(gMulti[5].summary, '本步出处与精确数据（2 条）');
+  assert.match(gMulti[6].lines[0], /闯关模式/);
+
+  // 4) Hostile HTML inside folded footnotes stays escaped as text nodes
+  const hostileFold = '**本步出处与精确数据**\n\n¹ <script>alert(1)</script> [x](javascript:alert(1))';
+  const tree = renderToTree(hostileFold);
+  let sawScriptTag = false;
+  walk(tree, (n) => {
+    if (n.tag === 'script') sawScriptTag = true;
+  });
+  assert.equal(sawScriptTag, false);
 });
