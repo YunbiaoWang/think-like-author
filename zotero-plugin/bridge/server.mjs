@@ -15,20 +15,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveCli, shellSpawnSpec, withPathPrepended, LineDecoder, TailBuffer } from './cli-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
 const SKILL_DIR = process.env.TLA_SKILL_DIR || path.resolve(__dirname, '..', '..');
 const SKILL_MD = path.join(SKILL_DIR, 'SKILL.md');
-const SESSIONS_FILE = path.join(__dirname, 'sessions.json');
-const TOKEN_FILE = path.join(__dirname, '.bridge-token');
+const DATA_DIR = process.env.TLA_BRIDGE_DATA_DIR || __dirname; // tests point this at a temp folder
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const TOKEN_FILE = path.join(DATA_DIR, '.bridge-token');
 const TOKEN = process.env.TLA_BRIDGE_TOKEN || crypto.randomBytes(24).toString('hex');
 const IS_WIN = process.platform === 'win32';
 const HEARTBEAT_MS = 15000;
@@ -82,84 +84,18 @@ function getSession(itemKey, backend) {
 
 // ---------- CLI Binary Resolution ----------
 
-function whichSync(cmd) {
-  const tool = IS_WIN ? 'where.exe' : 'which';
-  const res = spawnSync(tool, [cmd], { encoding: 'utf8', windowsHide: true });
-  if (res.status === 0 && res.stdout) {
-    const lines = res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    if (lines.length > 0) return lines[0];
-  }
-  return null;
-}
-
 /**
- * npm installs CLIs on Windows as .cmd shims. Running a shim needs cmd.exe, which re-parses
- * arguments (paths containing spaces or & break). Resolve the shim to the real .exe or .js
- * entry point so the CLI can be spawned directly.
+ * Locate a backend CLI by reading PATH and the package managers' install folders directly
+ * (see cli-utils.mjs). Launcher shims are followed to the real .exe or .js entry point so the
+ * CLI is spawned without cmd.exe.
  */
-function resolveWindowsShim(shimPath) {
-  try {
-    const text = fs.readFileSync(shimPath, 'utf8');
-    const dir = path.dirname(shimPath);
-    const re = /"%dp0%\\([^"]+?\.(exe|js|mjs|cjs))"/gi;
-    let match;
-    let jsEntry = null;
-    while ((match = re.exec(text)) !== null) {
-      const rel = match[1];
-      const full = path.join(dir, rel);
-      if (/node\.exe$/i.test(rel) || !fs.existsSync(full)) continue;
-      if (/\.exe$/i.test(rel)) return { cmd: full, prefixArgs: [] };
-      jsEntry = jsEntry || full;
-    }
-    if (jsEntry) return { cmd: process.execPath, prefixArgs: [jsEntry] };
-  } catch {}
-  return null;
-}
-
-function resolveFromPath(names) {
-  for (const name of names) {
-    const hit = whichSync(name);
-    if (!hit) continue;
-    if (IS_WIN && /\.(cmd|bat)$/i.test(hit)) {
-      return resolveWindowsShim(hit) || { cmd: hit, prefixArgs: [], viaShell: true };
-    }
-    if (IS_WIN && !/\.(exe|com)$/i.test(hit)) continue; // extensionless POSIX shim, skip
-    return { cmd: hit, prefixArgs: [] };
-  }
-  return null;
-}
-
 function resolveBackendBinaryUncached(backend) {
-  if (backend === 'claude') {
-    if (IS_WIN) {
-      const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-      const candidates = [
-        path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
-        path.join(os.homedir(), '.local', 'bin', 'claude.exe'),
-      ];
-      for (const exe of candidates) {
-        if (fs.existsSync(exe)) return { cmd: exe, prefixArgs: [] };
-      }
-      return resolveFromPath(['claude.exe', 'claude.cmd']);
-    }
-    return resolveFromPath(['claude']);
+  try {
+    return resolveCli(backend);
+  } catch (err) {
+    log(`Failed to resolve ${backend}:`, err.message);
+    return null;
   }
-
-  if (backend === 'agy') {
-    if (IS_WIN) {
-      const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-      const exe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-      if (fs.existsSync(exe)) return { cmd: exe, prefixArgs: [] };
-      return resolveFromPath(['agy.exe', 'agy.cmd']);
-    }
-    return resolveFromPath(['agy']);
-  }
-
-  if (backend === 'codex') {
-    return resolveFromPath(IS_WIN ? ['codex.exe', 'codex.cmd'] : ['codex']);
-  }
-
-  return null;
 }
 
 const BACKENDS = ['claude', 'agy', 'codex'];
@@ -254,10 +190,6 @@ function buildPrompt({ title, authors, year, pdfPath, abstract, mode, message, f
 
 // ---------- CLI Runners ----------
 
-function quoteForCmd(arg) {
-  return `"${String(arg).replace(/"/g, '""')}"`;
-}
-
 function killTree(child) {
   if (!child || child.exitCode !== null || child.killed) return;
   try {
@@ -280,10 +212,13 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
   }
 
   const pdfDir = pdfPath && fs.existsSync(pdfPath) ? path.dirname(pdfPath) : null;
-  const cwd = pdfDir || SKILL_DIR;
+  // cmd.exe cannot start in a UNC folder, so a shim-launched CLI gets a local working directory
+  const pdfDirUsable = pdfDir && !(bin.viaShell && /^\\\\/.test(pdfDir));
+  const cwd = [pdfDirUsable ? pdfDir : null, SKILL_DIR, os.homedir()].find((d) => d && fs.existsSync(d)) || process.cwd();
 
-  // Clean env so the CLIs don't think they run nested inside another agent session
-  const env = { ...process.env };
+  // Clean env so the CLIs don't think they run nested inside another agent session.
+  // The bridge's own node goes first on PATH for shims and CLIs that call `node`.
+  const env = withPathPrepended(process.env, path.dirname(process.execPath));
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
 
@@ -318,17 +253,22 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
 
   onStatus(`正在通过 ${backend} 读取论文并生成回复...`);
 
+  const launchLabel = bin.source && bin.source !== bin.cmd
+    ? `${bin.source} → ${[bin.cmd, ...bin.prefixArgs].join(' ')}`
+    : bin.cmd;
+
   let child;
   try {
     const spawnOpts = { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] };
     if (bin.viaShell) {
-      const line = [quoteForCmd(bin.cmd), ...args.map(quoteForCmd)].join(' ');
-      child = spawn(line, [], { ...spawnOpts, shell: true });
+      const spec = shellSpawnSpec(bin.cmd, args, env);
+      child = spawn(spec.file, spec.args, { ...spawnOpts, ...spec.options });
     } else {
       child = spawn(bin.cmd, [...bin.prefixArgs, ...args], spawnOpts);
     }
   } catch (err) {
-    onError(`启动 ${backend} 进程失败：${err.message}`);
+    detectCache.at = 0;
+    onError(`启动 ${backend} 进程失败：${err.message}\n启动命令：${launchLabel}`);
     return null;
   }
 
@@ -336,8 +276,8 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
   if (useStdin) child.stdin.write(prompt, 'utf8');
   child.stdin.end();
 
-  let stdoutBuf = '';
-  let stderrBuf = '';
+  let sawJson = false;
+  let stdoutNoise = '';
   let accumulated = '';
   let fallbackResult = '';
   let capturedSessionId = sessionId || null;
@@ -358,13 +298,19 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
 
   function handleJsonLine(line) {
     const trimmed = line.trim();
-    if (!trimmed || !trimmed.startsWith('{')) return;
-    let obj;
-    try {
-      obj = JSON.parse(trimmed);
-    } catch {
+    if (!trimmed) return;
+    let obj = null;
+    if (trimmed.startsWith('{')) {
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {}
+    }
+    if (!obj) {
+      // Plain text on stdout is usually an error printed before the JSON stream starts
+      stdoutNoise = `${stdoutNoise}${trimmed}\n`.slice(-2000);
       return;
     }
+    sawJson = true;
 
     if (backend === 'claude') {
       if (obj.session_id) emitSession(obj.session_id);
@@ -456,31 +402,34 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, onDelta, onStatus, 
     }
   }
 
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk;
-    const lines = stdoutBuf.split(/\r?\n/);
-    stdoutBuf = lines.pop() ?? '';
-    for (const line of lines) handleJsonLine(line);
-  });
+  // Both streams stay as bytes until a full line is in: CLI output is UTF-8, while messages from
+  // cmd.exe and Win32 arrive in the console code page (GBK on Chinese Windows).
+  const stdoutLines = new LineDecoder(handleJsonLine);
+  child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
 
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk) => {
-    stderrBuf = (stderrBuf + chunk).slice(-4000);
-  });
+  const stderrTail = new TailBuffer();
+  child.stderr.on('data', (chunk) => stderrTail.push(chunk));
 
   child.on('error', (err) => {
-    fail(`启动 ${backend} 进程失败：${err.message}`);
+    detectCache.at = 0;
+    fail(`启动 ${backend} 进程失败：${err.message}\n启动命令：${launchLabel}`);
   });
 
   child.on('close', (code) => {
-    if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
+    stdoutLines.flush();
     if (finished) return;
 
     const finalText = (accumulated || fallbackResult || '').trim();
     if (!finalText) {
-      const errDetail = stderrBuf.trim().slice(-600);
-      fail(errDetail || `${backend} 未返回内容（退出码 ${code}）`);
+      const errDetail = (stderrTail.text().trim() || stdoutNoise.trim()).slice(-600);
+      if (sawJson) {
+        fail(errDetail || `${backend} 未返回内容（退出码 ${code}）`);
+      } else {
+        // The CLI never produced its JSON stream: it failed to start
+        detectCache.at = 0;
+        log(`${backend} failed to start (exit ${code}): ${launchLabel}: ${errDetail}`);
+        fail(`${backend} 未能启动（退出码 ${code}）${errDetail ? `：${errDetail}` : ''}\n启动命令：${launchLabel}`);
+      }
       return;
     }
     finished = true;
@@ -814,6 +763,10 @@ server.listen(PORT, HOST, () => {
     console.error('[bridge] Failed to write token file:', err.message);
   }
   const { backends, defaultBackend } = detectBackends(true);
+  for (const b of BACKENDS) {
+    const bin = detectCache.bins[b];
+    if (bin) log(`${b}: ${[bin.cmd, ...bin.prefixArgs].join(' ')}${bin.viaShell ? ' (via cmd.exe)' : ''}`);
+  }
   log(`think-like-author bridge ${VERSION} listening on http://${HOST}:${PORT}`);
   log(`Skill: ${SKILL_MD} (${fs.existsSync(SKILL_MD) ? 'found' : 'missing'})`);
   log('Available CLIs:', JSON.stringify(backends), `(default: ${defaultBackend})`);

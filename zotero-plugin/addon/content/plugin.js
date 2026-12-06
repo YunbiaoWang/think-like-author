@@ -50,6 +50,17 @@
     Zotero.debug(`[ThinkLikeAuthor] ${msg}`);
   }
 
+  /** Compare dotted version strings: negative when a is older than b. */
+  function compareVersions(a, b) {
+    const pa = String(a).split(".").map((n) => parseInt(n, 10) || 0);
+    const pb = String(b).split(".").map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff) return diff;
+    }
+    return 0;
+  }
+
   function el(doc, tag, className, text) {
     const node = doc.createElementNS(XHTML, tag);
     if (className) node.className = className;
@@ -1244,8 +1255,11 @@
       } else if (!conv.loaded) {
         await this.loadSession(conv);
       }
+      // A failed turn never reached the saved session, so it leaves the transcript here too
+      conv.messages = conv.messages.filter((m) => !m.failed);
+      const userMsg = { role: "user", content: message || MODE_LABELS[mode] || "请介绍这篇论文" };
       const assistantMsg = { role: "assistant", content: "", live: true };
-      conv.messages.push({ role: "user", content: message || MODE_LABELS[mode] || "请介绍这篇论文" }, assistantMsg);
+      conv.messages.push(userMsg, assistantMsg);
       conv.loaded = true;
       conv.emit("messages");
 
@@ -1351,7 +1365,11 @@
           }
           conv.lastError = null;
         } else {
-          const msg = String(failure.message || failure);
+          let msg = String(failure.message || failure);
+          const bridgeVersion = this.bridge.health?.version;
+          if (bridgeVersion && this.version && compareVersions(bridgeVersion, this.version) < 0) {
+            msg += `\n本地桥接脚本是 v${bridgeVersion}，插件是 v${this.version}。请把 think-like-author skill 目录更新到最新版，然后重启 Zotero。`;
+          }
           debug(`Run failed: ${msg}`);
           conv.lastError = msg;
           if (assistantMsg.content.trim()) {
@@ -1359,6 +1377,10 @@
           } else {
             assistantMsg.content = `调用失败：${msg}`;
             assistantMsg.error = true;
+            // Nothing was saved for this turn: mark the pair so it can be retried and is
+            // dropped from the transcript, the follow-up chips and saved notes
+            assistantMsg.failed = userMsg.failed = true;
+            assistantMsg.retry = { mode, message, reset };
           }
         }
       } else {
@@ -1404,7 +1426,7 @@
     },
 
     confirmDiscard(win, conv) {
-      if (!conv.messages.length) return true;
+      if (!conv.messages.some((m) => !m.failed)) return true;
       return Services.prompt.confirm(
         win,
         "Think Like Author",
@@ -1653,11 +1675,13 @@
           const running = Boolean(this.conv?.running);
           const hasPaper = Boolean(this.paper);
           const hasMessages = Boolean(this.conv?.messages.length);
+          // Follow-up chips and note saving refer to an earlier reply, so they need one
+          const hasReply = Boolean(this.conv?.messages.some((m) => m.role === "assistant" && !m.failed && !m.live && m.content));
           for (const btn of runButtons) btn.disabled = running || !hasPaper;
           stopBtn.hidden = !running;
           resetBtn.disabled = !hasPaper || (!hasMessages && !running);
-          saveAllBtn.disabled = !hasMessages || running;
-          chipsRow.hidden = !hasMessages;
+          saveAllBtn.disabled = !hasReply || running;
+          chipsRow.hidden = !hasReply;
           backendSelect.disabled = false;
 
           if (running && !this.tickTimer) {
@@ -1716,8 +1740,22 @@
               if (m.live) {
                 this.liveNode = content;
                 this.renderLiveNode(m);
+              } else if (m.error) {
+                // Error text is shown verbatim: it can hold Windows paths and several lines
+                content.style.whiteSpace = "pre-wrap";
+                content.textContent = m.content;
               } else {
                 renderMarkdownToNode(doc, content, m.content);
+              }
+
+              if (m.failed && m.retry && !conv.running) {
+                const meta = el(doc, "div", "tla-msg-meta");
+                const actions = el(doc, "div", "tla-msg-actions");
+                const retryBtn = el(doc, "button", "tla-btn tla-btn-sm", "重试");
+                retryBtn.addEventListener("click", () => this.run({ ...m.retry, skipConfirm: true }));
+                actions.append(retryBtn);
+                meta.append(el(doc, "span", "tla-msg-tag", "这一轮没有保存"), actions);
+                card.appendChild(meta);
               }
 
               if (!m.live && !m.error && m.content) {
@@ -1886,7 +1924,7 @@
 
         async run(opts) {
           if (!this.paper || !this.conv || this.conv.running) return;
-          if (opts.reset && !self.confirmDiscard(win, this.conv)) return;
+          if (opts.reset && !opts.skipConfirm && !self.confirmDiscard(win, this.conv)) return;
           this.showToast("");
           const conv = this.conv;
           await this.refreshPaper(); // pick up a PDF attached since the pane was rendered
@@ -1992,7 +2030,7 @@
       saveAllBtn.addEventListener("click", async () => {
         if (!view.conv?.messages.length || !view.paper) return;
         const combined = view.conv.messages
-          .filter((m) => !m.error)
+          .filter((m) => !m.error && !m.failed)
           .map((m) => (m.role === "user" ? `> **问：** ${m.content.replace(/\n+/g, " ")}` : m.content))
           .join("\n\n---\n\n");
         saveAllBtn.disabled = true;

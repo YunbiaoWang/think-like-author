@@ -17,6 +17,8 @@ zotero-plugin/
 │       └── sidenav*.svg      # 侧边导航图标（浅色、深色）
 ├── bridge/
 │   ├── server.mjs            # 本地桥接服务 (127.0.0.1:17420)，零依赖
+│   ├── cli-utils.mjs         # 查找本机 CLI、解析 .cmd/.ps1 启动脚本、解码 CLI 输出
+│   ├── test/                 # 测试：node --test bridge/test/*.test.mjs
 │   ├── sessions.json         # 每篇论文的对话记录
 │   └── .bridge-token         # 桥接每次启动时生成的访问令牌
 ├── build.mjs                 # 打包脚本，生成 dist/think-like-author-zotero.xpi
