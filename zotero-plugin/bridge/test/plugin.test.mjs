@@ -609,3 +609,21 @@ test('collapsible footnotes: handles headings, English Sources & Notes, inline f
   });
   assert.equal(sawScriptTag, false);
 });
+
+// ---------- Auth error detection ----------
+
+test('isAuthErrorText flags account/subscription/OAuth failures and ignores unrelated errors', () => {
+  assert.equal(
+    plugin._isAuthErrorText(
+      "调用失败：Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due",
+    ),
+    true,
+  );
+  assert.equal(plugin._isAuthErrorText('HTTP 403 oauth_not_allowed_for_organization'), true);
+  assert.equal(plugin._isAuthErrorText('401 Unauthorized: Not logged in'), true);
+  assert.equal(plugin._isAuthErrorText('调用失败：当前账号未登录或登录已失效'), true);
+
+  assert.equal(plugin._isAuthErrorText('调用失败：无法读取本地 PDF 文件'), false);
+  assert.equal(plugin._isAuthErrorText('调用失败：连接本地桥接超时'), false);
+  assert.equal(plugin._isAuthErrorText(''), false);
+});

@@ -34,12 +34,16 @@ import {
   sanitizeRecommendMessages,
   buildRecommendPrompt,
   parseRecommendedNotes,
+  stripAnsi,
+  authCommandSpec,
+  parseAuthStatus,
+  extractAuthUrl,
 } from './cli-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.5.1';
+const VERSION = '0.6.0';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
@@ -57,6 +61,8 @@ const TOKEN = process.env.TLA_BRIDGE_TOKEN || crypto.randomBytes(24).toString('h
 const IS_WIN = process.platform === 'win32';
 const HEARTBEAT_MS = 15000;
 const DETECT_TTL_MS = 30000;
+const AUTH_STATUS_TIMEOUT_MS = Number(process.env.TLA_AUTH_STATUS_TIMEOUT_MS || 8000);
+const AUTH_LOGIN_TIMEOUT_MS = Number(process.env.TLA_AUTH_LOGIN_TIMEOUT_MS || 180000);
 
 function log(...args) {
   console.log(`[bridge ${new Date().toISOString().slice(11, 19)}]`, ...args);
@@ -250,6 +256,125 @@ function killTree(child) {
       child.kill('SIGTERM');
     }
   } catch {}
+}
+
+function cleanCliEnv() {
+  let env = withPathPrepended(process.env, path.dirname(process.execPath));
+  if (!IS_WIN) {
+    env = withPathAppended(env, searchDirs({ env }).filter((d) => fs.existsSync(d)));
+  }
+  delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  return env;
+}
+
+function spawnResolvedCli(bin, args, { cwd, env }) {
+  const spawnOpts = { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] };
+  if (bin.viaShell) {
+    const spec = shellSpawnSpec(bin.cmd, args, env);
+    return spawn(spec.file, spec.args, { ...spawnOpts, ...spec.options });
+  }
+  return spawn(bin.cmd, [...bin.prefixArgs, ...args], spawnOpts);
+}
+
+/** Run a short CLI utility command (e.g. `auth status` / `auth logout`) with a timeout. */
+function runCliCommand(bin, args, { timeoutMs = AUTH_STATUS_TIMEOUT_MS, onLine = null, onChild = null } = {}) {
+  return new Promise((resolve) => {
+    const cwd = [os.homedir(), SKILL_DIR].find((d) => d && fs.existsSync(d)) || process.cwd();
+    const env = cleanCliEnv();
+    let child;
+    try {
+      child = spawnResolvedCli(bin, args, { cwd, env });
+    } catch (err) {
+      return resolve({ code: -1, stdout: '', stderr: err.message || String(err), timedOut: false });
+    }
+    if (onChild) onChild(child);
+    child.stdin.on('error', () => {});
+    child.stdin.end();
+
+    const outLines = [];
+    const errLines = [];
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout: outLines.join('\n'), stderr: errLines.join('\n'), timedOut });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+      finish(-1);
+    }, timeoutMs);
+
+    const outDec = new LineDecoder((line) => {
+      outLines.push(line);
+      if (onLine) onLine(line, 'stdout');
+    });
+    const errDec = new LineDecoder((line) => {
+      errLines.push(line);
+      if (onLine) onLine(line, 'stderr');
+    });
+    child.stdout.on('data', (chunk) => outDec.push(chunk));
+    child.stderr.on('data', (chunk) => errDec.push(chunk));
+    child.on('error', (err) => {
+      errLines.push(err.message || String(err));
+      finish(-1);
+    });
+    child.on('close', (code) => {
+      outDec.flush();
+      errDec.flush();
+      finish(code ?? -1);
+    });
+  });
+}
+
+async function queryBackendAuthStatus(backend) {
+  let bin = resolveBackendBinary(backend);
+  if (!bin) {
+    detectBackends(true);
+    bin = detectCache.bins[backend] || null;
+  }
+  if (!bin) {
+    return { ok: true, backend, installed: false, supported: false, loggedIn: false, email: '', plan: '', detail: `未在本机找到 ${backend} CLI` };
+  }
+  const spec = authCommandSpec(backend, 'status');
+  if (!spec) {
+    return {
+      ok: true,
+      backend,
+      installed: true,
+      supported: false,
+      ...parseAuthStatus(backend, '', '', 0),
+    };
+  }
+  const r = await runCliCommand(bin, spec, { timeoutMs: AUTH_STATUS_TIMEOUT_MS });
+  if (r.timedOut) {
+    return { ok: true, backend, installed: true, supported: true, loggedIn: null, email: '', plan: '', detail: '查询登录状态超时' };
+  }
+  return {
+    ok: true,
+    backend,
+    installed: true,
+    supported: true,
+    ...parseAuthStatus(backend, r.stdout, r.stderr, r.code),
+  };
+}
+
+/** Drop CLI session IDs for one backend after an account switch while keeping chat history intact. */
+function clearBackendSessionIds(backend) {
+  let cleared = 0;
+  for (const s of Object.values(sessions)) {
+    if (s && s.backend === backend && s.sessionId) {
+      s.sessionId = null;
+      cleared++;
+    }
+  }
+  if (cleared > 0) saveSessions();
+  return cleared;
 }
 
 function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, statusLabel = '', onDelta = () => {}, onStatus = () => {}, onSessionId = () => {}, onDone, onError }) {
@@ -992,6 +1117,149 @@ async function handleRequest(req, res) {
       },
     });
     if (!child && !settled) finish();
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/auth/status') {
+    const { defaultBackend } = detectBackends();
+    const backend = textField(url.searchParams.get('backend')) || defaultBackend || 'claude';
+    if (!BACKENDS.includes(backend)) {
+      return sendJson(res, 400, { ok: false, error: `未知的后端：${backend.slice(0, 40)}` });
+    }
+    const status = await queryBackendAuthStatus(backend);
+    return sendJson(res, 200, status);
+  }
+
+  if (req.method === 'POST' && url.pathname === '/auth/relogin') {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+
+    const { backends, defaultBackend } = detectBackends();
+    const backend = textField(body.backend) || defaultBackend;
+    if (backend && !BACKENDS.includes(backend)) {
+      return sendJson(res, 400, { ok: false, error: `未知的后端：${backend.slice(0, 40)}` });
+    }
+    if (!backend || !backends[backend]) {
+      const refreshed = detectBackends(true);
+      if (!backend || !refreshed.backends[backend]) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: backend ? `未在本机找到 ${backend} CLI，请先安装。` : '未检测到可用的本地 CLI。',
+        });
+      }
+    }
+
+    const bin = resolveBackendBinary(backend);
+    const logoutSpec = authCommandSpec(backend, 'logout');
+    const loginSpec = authCommandSpec(backend, 'login');
+    if (!bin || !loginSpec) {
+      return sendJson(res, 400, { ok: false, error: `${backend} 不支持在插件内切换登录。` });
+    }
+
+    const authKey = `auth::${backend}`;
+    cancelRun(authKey);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    let clientGone = false;
+    let activeChild = null;
+    let settled = false;
+    let emittedUrl = '';
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+    }, HEARTBEAT_MS);
+
+    const finish = () => {
+      settled = true;
+      clearInterval(heartbeat);
+      if (activeRuns.get(authKey) === run) activeRuns.delete(authKey);
+      if (!res.writableEnded) res.end();
+    };
+
+    const run = {
+      cancel() {
+        if (settled) return;
+        clientGone = true;
+        killTree(activeChild);
+        writeSse(res, 'error', { message: '登录流程已被新的登录请求取消。' });
+        finish();
+      },
+    };
+    activeRuns.set(authKey, run);
+
+    res.on('close', () => {
+      if (settled) return;
+      clientGone = true;
+      killTree(activeChild);
+      clearInterval(heartbeat);
+      if (activeRuns.get(authKey) === run) activeRuns.delete(authKey);
+      log(`Client disconnected, stopped ${backend} auth relogin`);
+    });
+
+    log(`auth relogin ${backend} logoutFirst=${body.logoutFirst !== false}`);
+    if (body.logoutFirst !== false && logoutSpec) {
+      writeSse(res, 'status', { text: `正在退出 ${backend} 旧账号...` });
+      await runCliCommand(bin, logoutSpec, {
+        timeoutMs: 15000,
+        onChild: (c) => {
+          activeChild = c;
+          if (clientGone) killTree(c);
+        },
+      });
+      activeChild = null;
+      if (clientGone || settled) return;
+    }
+
+    writeSse(res, 'status', { text: `正在打开浏览器登录 ${backend} 新账号，请在浏览器中完成授权...` });
+    const loginResult = await runCliCommand(bin, loginSpec, {
+      timeoutMs: AUTH_LOGIN_TIMEOUT_MS,
+      onChild: (c) => {
+        activeChild = c;
+        if (clientGone) killTree(c);
+      },
+      onLine: (line) => {
+        if (clientGone || settled) return;
+        const foundUrl = extractAuthUrl(line);
+        if (foundUrl && foundUrl !== emittedUrl) {
+          emittedUrl = foundUrl;
+          writeSse(res, 'url', { url: foundUrl });
+        }
+        const clean = stripAnsi(line).trim();
+        if (clean && !/^https?:\/\//i.test(clean) && !/token|secret|cookie|bearer/i.test(clean) && clean.length <= 160) {
+          writeSse(res, 'status', { text: clean });
+        }
+      },
+    });
+    activeChild = null;
+    if (clientGone || settled) return;
+
+    if (loginResult.timedOut) {
+      writeSse(res, 'error', { message: '等待浏览器登录超时，请重试。' });
+      finish();
+      return;
+    }
+    if (loginResult.code !== 0) {
+      const detail = stripAnsi(loginResult.stderr || loginResult.stdout).trim().slice(-400);
+      writeSse(res, 'error', { message: detail || `${backend} 登录未完成（退出码 ${loginResult.code}）` });
+      finish();
+      return;
+    }
+
+    const clearedSessions = clearBackendSessionIds(backend);
+    const status = await queryBackendAuthStatus(backend);
+    if (clientGone || settled) return;
+    writeSse(res, 'done', { backend, status, clearedSessions });
+    finish();
     return;
   }
 

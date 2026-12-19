@@ -154,6 +154,14 @@
     );
   }
 
+  /** True when a failed reply looks like an account / OAuth / subscription auth problem. */
+  function isAuthErrorText(text) {
+    const s = String(text ?? "");
+    return /\b(?:401|403|oauth|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|plan\s+has\s+ended|subscription|billing|invalid\s+api\s+key|expired)\b|未登录|登录已失效|重新登录|订阅|账号权限|认证失败/i.test(
+      s
+    );
+  }
+
   function debug(msg) {
     Zotero.debug(`[ThinkLikeAuthor] ${msg}`);
   }
@@ -1302,6 +1310,35 @@
   gap: 6px;
   flex-wrap: wrap;
 }
+.tla-auth {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--tla-border);
+  background: var(--tla-soft);
+  font-size: 0.9em;
+}
+.tla-auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tla-auth-title { font-weight: 600; font-size: 0.98em; }
+.tla-auth-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fill-primary, inherit);
+}
+.tla-auth-detail { overflow-wrap: anywhere; flex: 1 1 auto; min-width: 0; }
+.tla-auth-notice { color: var(--accent-green, #2e9e56); overflow-wrap: anywhere; }
+.tla-auth-err { color: var(--accent-red, #db2c3a); overflow-wrap: anywhere; }
+.tla-auth-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .tla-empty {
   padding: 10px;
   border-radius: 6px;
@@ -1525,6 +1562,19 @@
     conversations: new Map(), // `${paperKey}::${backend}` -> Conversation
     shuttingDown: false,
     chatExpanded: false, // tall reading mode, shared by every pane until Zotero restarts
+    auth: {
+      open: false,
+      backend: "",
+      loading: false,
+      running: false,
+      startedAt: 0,
+      statusText: "",
+      loginUrl: "",
+      info: null,
+      error: "",
+      notice: "",
+      abortCtrl: null,
+    },
 
     get bridgeUrl() {
       return (getPref("bridgeUrl", DEFAULT_BRIDGE_URL) || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
@@ -1639,6 +1689,8 @@
         this.stopRun(conv);
         this.stopRecommend(conv);
       }
+      this.stopAuthRelogin();
+      this.auth.open = false;
       for (const view of this.views.values()) {
         view.destroy();
       }
@@ -2453,6 +2505,172 @@
       }
     },
 
+    syncAuthPanels() {
+      for (const view of this.views.values()) {
+        view.renderAuth();
+        view.renderControls();
+      }
+    },
+
+    stopAuthRelogin() {
+      if (this.auth.abortCtrl) {
+        try {
+          this.auth.abortCtrl.abort();
+        } catch {}
+      }
+    },
+
+    /** Query the active backend CLI's logged-in account via the bridge (non-secret fields only). */
+    async refreshAuthStatus(backend = this.backend, { preserveError = false } = {}) {
+      if (this.auth.running) return;
+      this.auth.backend = backend;
+      this.auth.loading = true;
+      if (!preserveError) this.auth.error = "";
+      this.syncAuthPanels();
+      try {
+        await this.ensureBridgeRunning();
+        if (this.auth.backend !== backend || this.auth.running) return;
+        const res = await this.api(`/auth/status?backend=${encodeURIComponent(backend)}`);
+        if (res.status === 404) {
+          throw new Error("当前桥接版本不支持在插件内查看或切换账号，请重启 Zotero 或更新桥接脚本。");
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error || `查询登录状态失败 (${res.status})`);
+        if (this.auth.backend !== backend) return;
+        this.auth.info = data;
+      } catch (err) {
+        if (this.auth.backend !== backend) return;
+        if (!preserveError || !this.auth.error) this.auth.error = String(err?.message || err);
+      } finally {
+        if (this.auth.backend === backend) this.auth.loading = false;
+        this.syncAuthPanels();
+      }
+    },
+
+    /**
+     * Log out the stale account and launch browser OAuth login for `backend` right from Zotero.
+     * On success, old CLI sessionIds for that backend are cleared while preserving chat history.
+     */
+    async startAuthRelogin(backend = this.backend) {
+      if (this.auth.running) return;
+      const a = this.auth;
+      a.open = true;
+      a.backend = backend;
+      a.loading = false;
+      a.running = true;
+      a.startedAt = Date.now();
+      a.statusText = "连接本地桥接...";
+      a.loginUrl = "";
+      a.error = "";
+      a.notice = "";
+      this.syncAuthPanels();
+
+      const { AbortCtl } = this._fetchEnv();
+      a.abortCtrl = AbortCtl ? new AbortCtl() : null;
+      const signal = a.abortCtrl?.signal;
+      let failure = null;
+      let donePayload = null;
+
+      try {
+        await this.ensureBridgeRunning();
+        if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+
+        a.statusText = `正在退出旧账号并打开 ${backend} 登录页...`;
+        this.syncAuthPanels();
+
+        const res = await this.api("/auth/relogin", {
+          method: "POST",
+          signal,
+          body: { backend, logoutFirst: true },
+        });
+        if (res.status === 404) {
+          throw new Error("当前桥接版本不支持在插件内切换账号，请重启 Zotero 或更新桥接脚本。");
+        }
+        if (!res.ok) {
+          let detail = await res.text();
+          try {
+            detail = JSON.parse(detail).error || detail;
+          } catch {}
+          throw new Error(detail || `启动重登失败 (${res.status})`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+
+        const processBlock = (block) => {
+          let evName = "message";
+          const dataLines = [];
+          for (const line of block.split(/\r?\n/)) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) return;
+          let payload;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch {
+            return;
+          }
+          if (evName === "status" && payload.text) {
+            a.statusText = payload.text;
+            this.syncAuthPanels();
+          } else if (evName === "url" && typeof payload.url === "string" && /^https:\/\//i.test(payload.url)) {
+            a.loginUrl = payload.url;
+            this.syncAuthPanels();
+          } else if (evName === "done") {
+            donePayload = payload;
+          } else if (evName === "error") {
+            throw new Error(payload.message || "重新登录失败");
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const blocks = buf.split(/\r?\n\r?\n/);
+          buf = blocks.pop() ?? "";
+          for (const b of blocks) {
+            if (b.trim()) processBlock(b);
+          }
+        }
+        if (buf.trim()) processBlock(buf);
+        if (!donePayload) throw new Error("登录连接中断，请确认浏览器授权是否完成。");
+      } catch (err) {
+        failure = err;
+      }
+
+      a.abortCtrl = null;
+      a.running = false;
+      a.statusText = "";
+      a.loginUrl = "";
+
+      if (failure) {
+        const aborted = failure.name === "AbortError" || signal?.aborted;
+        if (aborted) {
+          a.error = "";
+          a.notice = "已取消登录";
+        } else {
+          const msg = String(failure.message || failure);
+          debug(`Auth relogin failed: ${msg}`);
+          a.error = msg;
+        }
+        this.syncAuthPanels();
+        if (!this.shuttingDown && !String(a.error).includes("当前桥接版本不支持")) {
+          this.refreshAuthStatus(backend, { preserveError: true });
+        }
+      } else {
+        a.info = donePayload.status || null;
+        a.error = "";
+        const detail = a.info?.detail || "";
+        const cleared = Number(donePayload.clearedSessions) || 0;
+        a.notice = `已重新登录${detail ? `：${detail}` : ""}${cleared > 0 ? `（已重置 ${cleared} 篇旧会话，聊天记录已保留）` : ""}`;
+        this.syncAuthPanels();
+        this.refreshBridge(true);
+      }
+    },
+
     clearRecommendations(conv) {
       if (!conv?.rec) return;
       this.stopRecommend(conv);
@@ -2955,10 +3173,39 @@
       backendSelect.value = self.backend;
       const selectWrap = el(doc, "span", "tla-select-wrap");
       selectWrap.appendChild(backendSelect);
+      const authBtn = el(doc, "button", "tla-btn tla-btn-sm tla-auth-btn", "账号");
+      authBtn.title = "查看当前登录账号，或在 Zotero 内一键切换 / 重新登录";
       const expandBtn = el(doc, "button", "tla-btn tla-btn-sm tla-expand", "加高");
       const resetBtn = el(doc, "button", "tla-btn tla-btn-sm", "新对话");
-      controls.append(startBridgeBtn, selectWrap, expandBtn, resetBtn);
+      controls.append(startBridgeBtn, selectWrap, authBtn, expandBtn, resetBtn);
       topbar.append(statusWrap, controls);
+
+      // Account status & one-click relogin panel
+      const authPanel = el(doc, "div", "tla-auth");
+      authPanel.hidden = true;
+      const authHead = el(doc, "div", "tla-auth-head");
+      const authTitle = el(doc, "span", "tla-auth-title", "账号与登录");
+      const authHeadBtns = el(doc, "div", "tla-rec-tools");
+      const authRefreshBtn = el(doc, "button", "tla-btn tla-btn-sm", "刷新");
+      const authCloseBtn = el(doc, "button", "tla-btn tla-btn-sm", "收起");
+      authHeadBtns.append(authRefreshBtn, authCloseBtn);
+      authHead.append(authTitle, authHeadBtns);
+      const authRow = el(doc, "div", "tla-auth-row");
+      const authDot = el(doc, "span", "tla-dot");
+      const authDetail = el(doc, "span", "tla-auth-detail");
+      authRow.append(authDot, authDetail);
+      const authNotice = el(doc, "div", "tla-auth-notice");
+      authNotice.hidden = true;
+      const authErr = el(doc, "div", "tla-auth-err");
+      authErr.hidden = true;
+      const authActions = el(doc, "div", "tla-auth-actions");
+      const authReloginBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-primary", "切换 / 重登账号");
+      const authOpenUrlBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-accent", "在浏览器打开登录页");
+      authOpenUrlBtn.hidden = true;
+      const authCancelBtn = el(doc, "button", "tla-btn tla-btn-sm", "取消登录");
+      authCancelBtn.hidden = true;
+      authActions.append(authReloginBtn, authOpenUrlBtn, authCancelBtn);
+      authPanel.append(authHead, authRow, authNotice, authErr, authActions);
 
       // Paper info
       const paperBox = el(doc, "div", "tla-paper");
@@ -3084,7 +3331,7 @@
       const toast = el(doc, "div", "tla-toast");
       composer.append(textarea, footer, toast);
 
-      root.append(topbar, paperBox, starters, chatBox, resizer, pickBar, recPanel, drawer, chipsRow, composer);
+      root.append(topbar, authPanel, paperBox, starters, chatBox, resizer, pickBar, recPanel, drawer, chipsRow, composer);
 
       const runButtons = [btnMode1, btnMode1Full, btnMode2, chipContinue, chipPlain, chipCracks, sendBtn];
 
@@ -3171,6 +3418,7 @@
           const rec = this.conv?.rec;
           const recRunning = Boolean(rec?.running);
           const recOpen = Boolean(rec?.open);
+          const authRunning = Boolean(self.auth.running);
           const hasPaper = Boolean(this.paper);
           const hasMessages = Boolean(this.conv?.messages.length);
           // Follow-up chips and note saving refer to an earlier reply, so they need one
@@ -3179,6 +3427,9 @@
           stopBtn.hidden = !running;
           resetBtn.disabled = !hasPaper || (!hasMessages && !running);
           expandBtn.disabled = !hasMessages;
+          authBtn.classList.toggle("tla-btn-on", self.auth.open);
+          authBtn.setAttribute("aria-pressed", String(self.auth.open));
+          authBtn.textContent = authRunning ? "登录中..." : "账号";
           recBtn.disabled = (!hasReply && !recOpen && !recRunning) || (running && !recOpen);
           recBtn.classList.toggle("tla-btn-on", recOpen);
           recBtn.setAttribute("aria-pressed", String(recOpen));
@@ -3186,14 +3437,15 @@
           saveAllBtn.disabled = !hasReply || running;
           pickBtn.disabled = !hasReply && !this.pickMode;
           chipsRow.hidden = !hasReply;
-          backendSelect.disabled = false;
+          backendSelect.disabled = authRunning;
 
-          if ((running || recRunning) && !this.tickTimer) {
+          if ((running || recRunning || authRunning) && !this.tickTimer) {
             this.tickTimer = setInterval(() => {
               this.renderStatus();
               this.renderRecommendStatus();
+              this.renderAuthStatus();
             }, 1000);
-          } else if (!running && !recRunning && this.tickTimer) {
+          } else if (!running && !recRunning && !authRunning && this.tickTimer) {
             clearInterval(this.tickTimer);
             this.tickTimer = null;
           }
@@ -3201,6 +3453,54 @@
           this.renderPickBar();
           this.renderStatus();
           this.renderRecommendStatus();
+          this.renderAuthStatus();
+        },
+
+        // --- Backend account status & in-Zotero relogin
+
+        renderAuthStatus() {
+          if (this.destroyed || !self.auth.open) return;
+          const a = self.auth;
+          if (a.running) {
+            const secs = Math.max(0, Math.round((Date.now() - a.startedAt) / 1000));
+            authDot.className = "tla-dot busy";
+            authDetail.textContent = `${a.statusText || "正在等待浏览器授权..."} · ${secs}s`;
+          }
+        },
+
+        renderAuth() {
+          if (this.destroyed) return;
+          const a = self.auth;
+          authPanel.hidden = !a.open;
+          if (!a.open) return;
+
+          const activeBackend = a.backend || self.backend;
+          const label = BACKENDS.find(([id]) => id === activeBackend)?.[1] || activeBackend;
+          authTitle.textContent = `账号与登录 · ${label}`;
+
+          if (a.running) {
+            this.renderAuthStatus();
+          } else if (a.loading) {
+            authDot.className = "tla-dot busy";
+            authDetail.textContent = "正在查询当前登录账号...";
+          } else if (a.info && a.info.backend === activeBackend) {
+            authDot.className = `tla-dot ${a.info.loggedIn === true ? "ok" : a.info.loggedIn === false ? "err" : ""}`;
+            authDetail.textContent = a.info.detail || (a.info.loggedIn ? "已登录" : "未登录");
+          } else {
+            authDot.className = "tla-dot";
+            authDetail.textContent = "点击「刷新」查看登录状态，或直接点「切换 / 重登账号」";
+          }
+
+          authNotice.hidden = !a.notice;
+          authNotice.textContent = a.notice || "";
+          authErr.hidden = !a.error;
+          authErr.textContent = a.error || "";
+
+          authRefreshBtn.disabled = a.running || a.loading;
+          authReloginBtn.hidden = a.running;
+          authReloginBtn.disabled = a.loading || (a.info?.backend === activeBackend && a.info?.installed === false);
+          authCancelBtn.hidden = !a.running;
+          authOpenUrlBtn.hidden = !(a.running && a.loginUrl);
         },
 
         // --- AI-recommended note cards
@@ -3752,6 +4052,16 @@
               if (m.failed && m.retry && !conv.running) {
                 const meta = el(doc, "div", "tla-msg-meta");
                 const actions = el(doc, "div", "tla-msg-actions");
+                if (isAuthErrorText(m.content)) {
+                  const reloginBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-accent", "切换 / 重登账号");
+                  reloginBtn.addEventListener("click", () => {
+                    self.startAuthRelogin(conv.backend);
+                    try {
+                      authPanel.scrollIntoView({ block: "nearest" });
+                    } catch {}
+                  });
+                  actions.append(reloginBtn);
+                }
                 const retryBtn = el(doc, "button", "tla-btn tla-btn-sm", "重试");
                 retryBtn.addEventListener("click", () => this.run({ ...m.retry, skipConfirm: true }));
                 actions.append(retryBtn);
@@ -3905,6 +4215,7 @@
           this.applyChatHeight();
           this.renderMessages();
           this.renderRecommend();
+          this.renderAuth();
           this.renderControls();
           this.showToast(this.conv?.lastError && !this.conv.running ? this.conv.lastError : "", true);
 
@@ -4136,10 +4447,44 @@
       drawerCancelBtn.addEventListener("click", () => view.closeDrawer());
       drawerConfirmBtn.addEventListener("click", () => view.confirmDrawer());
 
+      authBtn.addEventListener("click", () => {
+        if (self.auth.open) {
+          self.auth.open = false;
+          self.syncAuthPanels();
+          return;
+        }
+        self.auth.open = true;
+        self.auth.notice = "";
+        self.auth.error = "";
+        self.syncAuthPanels();
+        if (!self.auth.running) self.refreshAuthStatus(self.backend);
+      });
+      authCloseBtn.addEventListener("click", () => {
+        self.auth.open = false;
+        self.syncAuthPanels();
+      });
+      authRefreshBtn.addEventListener("click", () => {
+        self.auth.notice = "";
+        self.refreshAuthStatus(self.backend);
+      });
+      authReloginBtn.addEventListener("click", () => {
+        self.startAuthRelogin(self.backend);
+      });
+      authCancelBtn.addEventListener("click", () => {
+        self.stopAuthRelogin();
+      });
+      authOpenUrlBtn.addEventListener("click", () => {
+        if (self.auth.loginUrl) Zotero.launchURL(self.auth.loginUrl);
+      });
+
       backendSelect.addEventListener("change", () => {
         self.backend = backendSelect.value;
         for (const other of self.views.values()) {
           other.onBackendChange();
+        }
+        if (self.auth.open && !self.auth.running) {
+          self.auth.notice = "";
+          self.refreshAuthStatus(self.backend);
         }
       });
 
@@ -4199,6 +4544,7 @@
       view.renderPaper();
       view.renderMessages();
       view.renderRecommend();
+      view.renderAuth();
       view.renderControls();
       return view;
     },
@@ -4213,6 +4559,7 @@
     _recommendedCardsToMarkdown: recommendedCardsToMarkdown,
     _recommendedCardsLabel: recommendedCardsLabel,
     _isSavableMessage: isSavableMessage,
+    _isAuthErrorText: isAuthErrorText,
     _sortNoteTargets: sortNoteTargets,
     _renderMarkdownToNode: renderMarkdownToNode,
     _parseBlocks: parseBlocks,

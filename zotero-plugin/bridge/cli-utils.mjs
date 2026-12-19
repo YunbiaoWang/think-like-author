@@ -746,3 +746,109 @@ export function parseRecommendedNotes(rawText) {
   const fallbackItems = fallbackMarkdownCards(text);
   return { items: fallbackItems, fallback: fallbackItems.length > 0 };
 }
+
+// ---------- Backend CLI auth helpers ----------
+
+/** Strip ANSI CSI/OSC escape sequences so CLI login output stays readable in Zotero. */
+export function stripAnsi(text) {
+  return String(text ?? '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+}
+
+/** Subcommand args for status / logout / login of each supported CLI, or null if unsupported. */
+export function authCommandSpec(backend, action) {
+  if (backend === 'claude') {
+    if (action === 'status') return ['auth', 'status'];
+    if (action === 'logout') return ['auth', 'logout'];
+    if (action === 'login') return ['auth', 'login'];
+  } else if (backend === 'codex') {
+    if (action === 'status') return ['login', 'status'];
+    if (action === 'logout') return ['logout'];
+    if (action === 'login') return ['login'];
+  } else if (backend === 'agy') {
+    if (action === 'logout') return ['logout'];
+    if (action === 'login') return ['login'];
+  }
+  return null;
+}
+
+/**
+ * Parse safe, non-secret login status fields from CLI output.
+ * Never returns tokens, cookies, or raw credential payloads.
+ */
+export function parseAuthStatus(backend, stdout, stderr = '', exitCode = 0) {
+  const out = stripAnsi(stdout).trim();
+  const err = stripAnsi(stderr).trim();
+  const combined = [out, err].filter(Boolean).join('\n').trim();
+
+  if (backend === 'claude') {
+    const candidates = [out, ...extractBalancedJsonCandidates(out)];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      try {
+        const obj = JSON.parse(candidate);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj) && 'loggedIn' in obj) {
+          const loggedIn = Boolean(obj.loggedIn);
+          const email = typeof obj.email === 'string' ? obj.email.trim().slice(0, 120) : '';
+          const planRaw =
+            (typeof obj.subscriptionType === 'string' && obj.subscriptionType.trim()) ||
+            (typeof obj.authMethod === 'string' && obj.authMethod.trim()) ||
+            '';
+          const plan = planRaw.slice(0, 40);
+          const detail = loggedIn
+            ? email
+              ? `${email}${plan ? ` (${plan})` : ''}`
+              : plan
+                ? `已登录 (${plan})`
+                : '已登录'
+            : '未登录';
+          return { loggedIn, email, plan, detail };
+        }
+      } catch {}
+    }
+    if (/not\s+logged\s+in|logged\s+out/i.test(combined)) {
+      return { loggedIn: false, email: '', plan: '', detail: '未登录' };
+    }
+    const first = combined.split(/\r?\n/).find((l) => l.trim()) || '';
+    return {
+      loggedIn: null,
+      email: '',
+      plan: '',
+      detail: first.slice(0, 120) || (exitCode === 0 ? '状态未知' : `查询失败（退出码 ${exitCode}）`),
+    };
+  }
+
+  if (backend === 'codex') {
+    const first = combined.split(/\r?\n/).find((l) => l.trim()) || '';
+    if (/not\s+logged\s+in|unauthenticated|no\s+credentials/i.test(combined)) {
+      return { loggedIn: false, email: '', plan: '', detail: '未登录' };
+    }
+    if (exitCode === 0 && /logged\s+in/i.test(combined)) {
+      return { loggedIn: true, email: '', plan: '', detail: first.slice(0, 120) || '已登录' };
+    }
+    return {
+      loggedIn: null,
+      email: '',
+      plan: '',
+      detail: first.slice(0, 120) || (exitCode === 0 ? '状态未知' : `查询失败（退出码 ${exitCode}）`),
+    };
+  }
+
+  return { loggedIn: null, email: '', plan: '', detail: '不支持单独查询账号状态，可直接点击切换/重登' };
+}
+
+/** Extract a non-local https:// OAuth authorization URL printed by a CLI during login. */
+export function extractAuthUrl(text) {
+  const clean = stripAnsi(text);
+  for (const m of clean.matchAll(/https:\/\/[^\s"'<>)\]]+/gi)) {
+    const url = m[0].replace(/[.,;!?]+$/, '');
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') continue;
+      return parsed.href;
+    } catch {}
+  }
+  return null;
+}

@@ -3,9 +3,9 @@
     "think-like-author@yunbiaowang.github.io": {
       "updates": [
         {
-          "version": "0.5.1",
+          "version": "0.6.0",
           "update_link": "https://raw.githubusercontent.com/YunbiaoWang/think-like-author/main/zotero-plugin/dist/think-like-author-zotero.xpi",
-          "update_hash": "sha256:831cd6bf4cc6736ffc11082f76dbb3298a3342d87b029e8c94ed54c1b99b7a0e",
+          "update_hash": "sha256:24b447a2229026fa81e258a1ca618d70bec0c1afd1c150aa8a92e3a9a5375adb",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",

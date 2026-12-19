@@ -66,6 +66,54 @@ function fakeCli(kind) {
   };
 
   async function main(prompt) {
+    // Handle auth subcommands used by /auth/status and /auth/relogin
+    const authFile = process.env.FAKE_CLI_OUT ? path.join(process.env.FAKE_CLI_OUT, `auth-${kind}.json`) : null;
+    const readAuth = () => {
+      try {
+        return authFile && fs.existsSync(authFile) ? JSON.parse(fs.readFileSync(authFile, 'utf8')) : { loggedIn: true, email: 'old@example.com', subscriptionType: 'max' };
+      } catch {
+        return { loggedIn: false };
+      }
+    };
+    const writeAuth = (obj) => {
+      if (authFile) fs.writeFileSync(authFile, JSON.stringify(obj));
+    };
+
+    const isStatus = (kind === 'claude' && args[0] === 'auth' && args[1] === 'status') || (kind === 'codex' && args[0] === 'login' && args[1] === 'status');
+    if (isStatus) {
+      const cur = readAuth();
+      if (kind === 'claude') process.stdout.write(JSON.stringify(cur) + '\n');
+      else process.stdout.write((cur.loggedIn ? 'Logged in using ChatGPT' : 'Not logged in') + '\n');
+      process.exitCode = cur.loggedIn ? 0 : 1;
+      return;
+    }
+    const isLogout = (kind === 'claude' && args[0] === 'auth' && args[1] === 'logout') || ((kind === 'codex' || kind === 'agy') && args[0] === 'logout');
+    if (isLogout) {
+      writeAuth({ loggedIn: false, loggedOutOnce: true });
+      process.stdout.write('Logged out\n');
+      return;
+    }
+    const isLogin = (kind === 'claude' && args[0] === 'auth' && args[1] === 'login') || ((kind === 'codex' || kind === 'agy') && args[0] === 'login');
+    if (isLogin) {
+      const modeFile = process.env.FAKE_CLI_OUT ? path.join(process.env.FAKE_CLI_OUT, `auth-mode-${kind}.txt`) : null;
+      const mode = modeFile && fs.existsSync(modeFile) ? fs.readFileSync(modeFile, 'utf8').trim() : 'ok';
+      if (mode === 'slow') {
+        const grandchild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+        process.stdout.write('Open https://claude.ai/oauth/authorize?state=slow\n');
+        fs.writeFileSync(
+          path.join(process.env.FAKE_CLI_OUT, 'slow-auth.json'),
+          JSON.stringify({ pid: process.pid, grandchild: grandchild.pid }),
+        );
+        await sleep(120000);
+        return;
+      }
+      process.stdout.write('Opening browser: https://claude.ai/oauth/authorize?client_id=test\n');
+      await sleep(40);
+      writeAuth({ loggedIn: true, email: 'new@example.com', subscriptionType: 'pro' });
+      process.stdout.write('Login successful\n');
+      return;
+    }
+
     const scenario = (/\[\[scenario:([\w-]+)\]\]/.exec(prompt) || [])[1] || 'echo';
 
     if (args.includes('gone-session')) {
@@ -990,6 +1038,131 @@ test('/recommend-notes blocks idle /shutdown with 409 while running, and client 
   ctrl.abort();
   await pending;
   assert.ok(await waitFor(() => !alive(pids.pid) && !alive(pids.grandchild)), 'recommend CLI tree stopped on disconnect');
+
+  const ok = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '{}',
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(await exitOf(bridge), 0);
+});
+
+// ---------- /auth/status & /auth/relogin ----------
+
+function authRelogin(bridge, body, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(JSON.stringify(body), 'utf8');
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: bridge.port,
+        path: '/auth/relogin',
+        method: 'POST',
+        headers: {
+          Host: `127.0.0.1:${bridge.port}`,
+          'X-TLA-Token': TOKEN,
+          'Content-Type': 'application/json',
+          'Content-Length': data.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode !== 200) return resolve({ status: res.statusCode, text, events: [] });
+          const events = [];
+          for (const block of text.split(/\r?\n\r?\n/)) {
+            if (!block.trim()) continue;
+            let event = 'message';
+            const lines = [];
+            for (const l of block.split(/\r?\n/)) {
+              if (l.startsWith('event:')) event = l.slice(6).trim();
+              else if (l.startsWith('data:')) lines.push(l.slice(5).trim());
+            }
+            if (lines.length) events.push({ event, data: JSON.parse(lines.join('\n')) });
+          }
+          resolve({ status: 200, text, events });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        req.destroy();
+        resolve({ aborted: true, events: [] });
+      });
+    }
+    req.end(data);
+  });
+}
+
+test('/auth/status and /auth/relogin enforce access control, switch accounts and clear only that backend sessionIds', async () => {
+  const bridge = await startBridge('auth-flow', 17478, installFakeClis(path.join(root, 'auth-flow', 'bin')));
+  const host = `127.0.0.1:${bridge.port}`;
+  const headers = { Host: host, 'X-TLA-Token': TOKEN };
+
+  // Access control
+  assert.equal((await rawRequest(bridge, { pathname: '/auth/status?backend=claude', headers: { Host: host } })).status, 401);
+  assert.equal((await rawRequest(bridge, { pathname: '/auth/status?backend=claude', headers: { Host: `evil.example:${bridge.port}`, 'X-TLA-Token': TOKEN } })).status, 403);
+  assert.equal((await rawRequest(bridge, { method: 'POST', pathname: '/auth/relogin', headers: { Host: host, 'X-TLA-Token': TOKEN, Origin: 'https://evil.example' }, body: '{}' })).status, 403);
+
+  // Create saved sessions for BOTH claude and codex
+  assert.ok(doneOf(await chat(bridge, { itemKey: 'P-AUTH', backend: 'claude', message: 'hello claude', reset: true })));
+  assert.ok(doneOf(await chat(bridge, { itemKey: 'P-AUTH', backend: 'codex', message: 'hello codex', reset: true })));
+
+  // Initial status shows old@example.com
+  const sBefore = JSON.parse((await rawRequest(bridge, { pathname: '/auth/status?backend=claude', headers })).text);
+  assert.equal(sBefore.loggedIn, true);
+  assert.equal(sBefore.email, 'old@example.com');
+
+  // agy reports installed + unsupported status cleanly
+  const sAgy = JSON.parse((await rawRequest(bridge, { pathname: '/auth/status?backend=agy', headers })).text);
+  assert.equal(sAgy.installed, true);
+  assert.equal(sAgy.supported, false);
+
+  // Relogin switches claude to new@example.com, emits OAuth URL, clears claude sessionId while keeping messages & codex sessionId
+  const relog = await authRelogin(bridge, { backend: 'claude' });
+  assert.equal(relog.status, 200);
+  const urlEv = relog.events.find((e) => e.event === 'url');
+  assert.equal(urlEv?.data?.url, 'https://claude.ai/oauth/authorize?client_id=test');
+  const doneEv = relog.events.find((e) => e.event === 'done')?.data;
+  assert.ok(doneEv, relog.text);
+  assert.equal(doneEv.status.email, 'new@example.com');
+  assert.equal(doneEv.clearedSessions, 1);
+
+  const claudeSess = JSON.parse((await rawRequest(bridge, { pathname: '/session?itemKey=P-AUTH&backend=claude', headers })).text);
+  assert.equal(claudeSess.sessionId, null, 'stale claude sessionId cleared after account switch');
+  assert.equal(claudeSess.messages.length, 2, 'chat history preserved');
+
+  const codexSess = JSON.parse((await rawRequest(bridge, { pathname: '/session?itemKey=P-AUTH&backend=codex', headers })).text);
+  assert.equal(codexSess.sessionId, 'codex-session-1', 'other backend sessionId untouched');
+
+  bridge.child.kill();
+});
+
+test('/auth/relogin blocks idle /shutdown with 409 while waiting for browser login and stops on disconnect', async () => {
+  const bridge = await startBridge('auth-cancel', 17479, installFakeClis(path.join(root, 'auth-cancel', 'bin'), ['claude']));
+  fs.writeFileSync(path.join(bridge.outDir, 'auth-mode-claude.txt'), 'slow');
+
+  const ctrl = new AbortController();
+  const pending = authRelogin(bridge, { backend: 'claude' }, { signal: ctrl.signal });
+  const pids = await slowPids(bridge, 'auth');
+  assert.ok(pids, 'slow login started');
+
+  const busy = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/shutdown',
+    headers: { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN },
+    body: '{}',
+  });
+  assert.equal(busy.status, 409);
+
+  ctrl.abort();
+  await pending;
+  assert.ok(await waitFor(() => !alive(pids.pid) && !alive(pids.grandchild)), 'login CLI tree stopped on disconnect');
 
   const ok = await rawRequest(bridge, {
     method: 'POST',
