@@ -38,12 +38,16 @@ import {
   authCommandSpec,
   parseAuthStatus,
   extractAuthUrl,
+  validateModelName,
+  parseAgyModelsOutput,
+  parseCodexModelsCache,
+  buildClaudeModelList,
 } from './cli-utils.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const PROTOCOL = 2;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.TLA_BRIDGE_PORT || 17420);
@@ -61,6 +65,7 @@ const TOKEN = process.env.TLA_BRIDGE_TOKEN || crypto.randomBytes(24).toString('h
 const IS_WIN = process.platform === 'win32';
 const HEARTBEAT_MS = 15000;
 const DETECT_TTL_MS = 30000;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const AUTH_STATUS_TIMEOUT_MS = Number(process.env.TLA_AUTH_STATUS_TIMEOUT_MS || 8000);
 const AUTH_LOGIN_TIMEOUT_MS = Number(process.env.TLA_AUTH_LOGIN_TIMEOUT_MS || 180000);
 
@@ -377,7 +382,79 @@ function clearBackendSessionIds(backend) {
   return cleared;
 }
 
-function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, statusLabel = '', onDelta = () => {}, onStatus = () => {}, onSessionId = () => {}, onDone, onError }) {
+const modelCache = new Map(); // backend -> { at, models, source }
+
+const CODEX_FALLBACK_MODELS = [
+  { id: 'gpt-5.4', label: 'GPT-5.4' },
+  { id: 'gpt-5.3-codex', label: 'GPT-5.3-Codex' },
+  { id: 'gpt-5.2-codex', label: 'GPT-5.2-Codex' },
+  { id: 'o3', label: 'o3' },
+];
+
+async function listBackendModels(backend, force = false) {
+  const cached = modelCache.get(backend);
+  if (!force && cached && Date.now() - cached.at < MODEL_CACHE_TTL_MS) {
+    return { models: cached.models, source: cached.source };
+  }
+
+  let models = [];
+  let source = 'preset';
+
+  if (backend === 'claude') {
+    const cfgDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    let settingsText = '';
+    try {
+      settingsText = fs.readFileSync(path.join(cfgDir, 'settings.json'), 'utf8');
+    } catch {}
+    models = buildClaudeModelList(settingsText);
+    source = settingsText ? 'claude-settings' : 'preset';
+  } else if (backend === 'agy') {
+    let bin = resolveBackendBinary('agy');
+    if (!bin) {
+      detectBackends(true);
+      bin = detectCache.bins.agy || null;
+    }
+    if (bin) {
+      const r = await runCliCommand(bin, ['models'], { timeoutMs: 10000 });
+      models = parseAgyModelsOutput(r.stdout);
+      source = models.length ? 'agy-cli' : 'empty';
+    } else {
+      source = 'not-installed';
+    }
+  } else if (backend === 'codex') {
+    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    try {
+      const cacheText = fs.readFileSync(path.join(codexHome, 'models_cache.json'), 'utf8');
+      models = parseCodexModelsCache(cacheText);
+    } catch {}
+    if (models.length) {
+      source = 'codex-cache';
+    } else {
+      models = CODEX_FALLBACK_MODELS;
+      source = 'preset';
+    }
+  }
+
+  if (models.length || backend !== 'agy') {
+    modelCache.set(backend, { at: Date.now(), models, source });
+  }
+  return { models, source };
+}
+
+function listOtherBackendSessions(itemKey, backend) {
+  const out = [];
+  for (const b of BACKENDS) {
+    if (b === backend) continue;
+    const s = peekSession(itemKey, b);
+    if (s && Array.isArray(s.messages) && s.messages.length > 0) {
+      out.push({ backend: b, messageCount: s.messages.length, updatedAt: s.updatedAt || 0 });
+    }
+  }
+  out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return out;
+}
+
+function spawnCliTurn({ backend, prompt, pdfPath, sessionId, model = '', noTools = false, statusLabel = '', onDelta = () => {}, onStatus = () => {}, onSessionId = () => {}, onDone, onError }) {
   const bin = resolveBackendBinary(backend);
   if (!bin) {
     onError(`未在本机找到 ${backend} CLI，请先安装或切换其他后端。`);
@@ -410,6 +487,7 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, st
       '--verbose',
       '--include-partial-messages',
     ];
+    if (model) args.push('--model', model);
     if (!noTools) {
       args.push('--allowedTools', 'Read,Bash,Glob,Grep');
       if (pdfDir) args.push('--add-dir', pdfDir);
@@ -419,6 +497,7 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, st
   } else if (backend === 'agy') {
     useStdin = false;
     args = ['--output-format', 'stream-json', '--mode', 'auto'];
+    if (model) args.push('--model', model);
     if (!noTools) {
       if (pdfDir) args.push('--add-dir', pdfDir);
       if (fs.existsSync(SKILL_DIR)) args.push('--add-dir', SKILL_DIR);
@@ -436,13 +515,17 @@ function spawnCliTurn({ backend, prompt, pdfPath, sessionId, noTools = false, st
     }
   } else if (backend === 'codex') {
     if (sessionId) {
-      args = ['exec', 'resume', sessionId, '--skip-git-repo-check', '--json', '-'];
+      args = ['exec', 'resume'];
+      if (model) args.push('--model', model);
+      args.push(sessionId, '--skip-git-repo-check', '--json', '-');
     } else {
-      args = ['exec', '--skip-git-repo-check', '--json', '--cd', cwd, '-'];
+      args = ['exec'];
+      if (model) args.push('--model', model);
+      args.push('--skip-git-repo-check', '--json', '--cd', cwd, '-');
     }
   }
 
-  onStatus(statusLabel || `正在通过 ${backend} 读取论文并生成回复...`);
+  onStatus(statusLabel || `正在通过 ${backend}${model ? ` (${model})` : ''} 读取论文并生成回复...`);
 
   const launchLabel = bin.source && bin.source !== bin.cmd
     ? `${bin.source} → ${[bin.cmd, ...bin.prefixArgs].join(' ')}`
@@ -768,7 +851,47 @@ async function handleRequest(req, res) {
       sessionId: s?.sessionId || null,
       messages: s?.messages || [],
       running: activeRuns.has(sessionKey(itemKey, backend)),
+      otherBackends: listOtherBackendSessions(itemKey, backend),
     });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/session/copy') {
+    try {
+      const body = await readJsonBody(req);
+      const itemKey = textField(body.itemKey) || 'default';
+      const fromBackend = textField(body.fromBackend);
+      const toBackend = textField(body.toBackend);
+      if (!BACKENDS.includes(fromBackend) || !BACKENDS.includes(toBackend) || fromBackend === toBackend) {
+        return sendJson(res, 400, { ok: false, error: '源后端或目标后端无效' });
+      }
+      const src = peekSession(itemKey, fromBackend);
+      if (!src || !Array.isArray(src.messages) || !src.messages.length) {
+        return sendJson(res, 400, { ok: false, error: '源后端没有可复制的对话记录' });
+      }
+      const dstKey = sessionKey(itemKey, toBackend);
+      cancelRun(dstKey);
+      cancelRun(`recommend::${dstKey}`);
+      const dst = getSession(itemKey, toBackend);
+      // Keep full transcript text; leave sessionId null so the target backend starts cleanly with recap
+      dst.sessionId = null;
+      dst.messages = src.messages.map((m) => ({ role: m.role, content: m.content, ts: m.ts || Date.now() }));
+      dst.updatedAt = Date.now();
+      saveSessions();
+      return sendJson(res, 200, { ok: true, messages: dst.messages });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/models') {
+    const { defaultBackend } = detectBackends();
+    const backend = textField(url.searchParams.get('backend')) || defaultBackend || 'claude';
+    if (!BACKENDS.includes(backend)) {
+      return sendJson(res, 400, { ok: false, error: `未知的后端：${backend.slice(0, 40)}` });
+    }
+    const force = url.searchParams.get('refresh') === '1';
+    const { models, source } = await listBackendModels(backend, force);
+    return sendJson(res, 200, { ok: true, backend, models, source });
   }
 
   if (req.method === 'POST' && url.pathname === '/session/reset') {
@@ -833,6 +956,10 @@ async function handleRequest(req, res) {
     const itemKey = textField(body.itemKey) || 'default';
     const mode = textField(body.mode) || 'ask';
     const message = textField(body.message);
+    const model = validateModelName(body.model === undefined ? '' : body.model);
+    if (model === null) {
+      return sendJson(res, 400, { ok: false, error: '模型名称格式无效，只允许字母、数字及 . _ - : / @ 且不能以 - 开头。' });
+    }
     // A PDF that is not on disk (not downloaded yet, or moved) is treated as no PDF
     let pdfPath = textField(body.pdfPath);
     try {
@@ -944,6 +1071,7 @@ async function handleRequest(req, res) {
         prompt: promptFor(resumeId),
         pdfPath,
         sessionId: resumeId,
+        model,
         onStatus: (text) => writeSse(res, 'status', { text }),
         onSessionId: (id) => {
           pendingSessionId = id;
@@ -1015,6 +1143,10 @@ async function handleRequest(req, res) {
     }
 
     const itemKey = textField(body.itemKey) || 'default';
+    const model = validateModelName(body.model === undefined ? '' : body.model);
+    if (model === null) {
+      return sendJson(res, 400, { ok: false, error: '模型名称格式无效，只允许字母、数字及 . _ - : / @ 且不能以 - 开头。' });
+    }
     let messages = sanitizeRecommendMessages(body.messages);
     if (!messages.length) {
       messages = sanitizeRecommendMessages(peekSession(itemKey, backend)?.messages);
@@ -1097,8 +1229,9 @@ async function handleRequest(req, res) {
       prompt,
       pdfPath: '',
       sessionId: null,
+      model,
       noTools: true,
-      statusLabel: `正在用 ${backend} 提炼值得存入笔记的要点...`,
+      statusLabel: `正在用 ${backend}${model ? ` (${model})` : ''} 提炼值得存入笔记的要点...`,
       onStatus: (text) => writeSse(res, 'status', { text }),
       onDone: ({ fullText }) => {
         if (clientGone) return;

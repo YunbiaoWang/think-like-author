@@ -104,6 +104,17 @@ node --test bridge/test/*.test.mjs  # 全部测试
 
 每条回复下方有「复制」和「存入笔记」。「新对话」和三个模式按钮会清空这篇论文的当前对话，点击后需要确认。
 
+### 选择模型与跨后端接续
+
+顶栏下方新增「模型」选择行，各后端独立记住上次选中的模型（发消息和「推荐笔记」都会带上 `--model`）：
+
+- **Claude Code**：默认提供 `Opus`、`Sonnet`、`Haiku` 别名，并自动读取本机 `~/.claude/settings.json` 中已配置的模型；
+- **Antigravity (`agy`)**：通过本机 `agy models` 实时读取账号可用模型列表；
+- **Codex**：自动读取本机 `~/.codex/models_cache.json` 中的可见模型列表；
+- 全部后端均支持「自定义模型...」手动输入任意模型 ID，也支持随时点「刷新模型」。
+
+同一篇论文如果此前在另一个后端聊过，切到当前空白后端时会自动提示，并支持一键切换查看或把历史对话带入当前后端继续聊（原后端记录保持不动）。
+
 ### 切换或重新登录账号
 
 在网页端或桌面端切换账号后，如果侧边栏里的 CLI 仍停留在旧账号，可以直接点顶栏的「账号」按钮查看当前后端登录状态（Claude 会显示当前登录邮箱），并点「切换 / 重登账号」：插件会在后台自动退出旧凭证并拉起系统浏览器完成新账号 OAuth 授权，登录成功后自动清理该后端的旧会话 ID（保留历史聊天记录不丢）。如果对话遇到 401/403 登录或订阅失效报错，错误气泡的「重试」旁也会直接提供「切换 / 重登账号」入口。
@@ -145,6 +156,7 @@ node --test bridge/test/*.test.mjs  # 全部测试
 | 配置项 | 作用 | 默认值 |
 |---|---|---|
 | `extensions.zotero.think-like-author.backend` | 使用的 CLI：`claude`、`agy` 或 `codex`。侧边栏下拉框会同步修改它 | `claude` |
+| `extensions.zotero.think-like-author.model.<backend>` | 各后端选中的模型 ID（留空则跟随 CLI 默认配置）。侧边栏「模型」下拉框会同步修改它 | 空 |
 | `extensions.zotero.think-like-author.bridgeUrl` | 桥接地址 | `http://127.0.0.1:17420` |
 | `extensions.zotero.think-like-author.bridgeScript` | 开发用：`server.mjs` 的完整路径。设置后插件启动这份脚本，对话记录和令牌放在脚本所在目录，skill 取脚本上两级目录。留空时用插件自带的桥接 | 空 |
 | `extensions.zotero.think-like-author.nodePath` | `node` 可执行文件的完整路径。留空时从 `PATH` 和常见安装目录查找 | 空 |

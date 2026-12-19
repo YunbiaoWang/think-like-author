@@ -627,3 +627,23 @@ test('isAuthErrorText flags account/subscription/OAuth failures and ignores unre
   assert.equal(plugin._isAuthErrorText('调用失败：连接本地桥接超时'), false);
   assert.equal(plugin._isAuthErrorText(''), false);
 });
+
+// ---------- Model selection helpers ----------
+
+test('model selector helpers validate custom input and merge default, discovered and custom options', () => {
+  assert.equal(plugin._sanitizeModelInput(' opus '), 'opus');
+  assert.equal(plugin._sanitizeModelInput(''), '');
+  assert.equal(plugin._sanitizeModelInput('--evil'), null);
+  assert.equal(plugin._sanitizeModelInput('a b'), null);
+
+  const opts = plugin._mergeModelOptions(
+    [
+      { id: 'opus', label: 'Opus' },
+      { id: 'sonnet', label: 'Sonnet' },
+      { id: 'opus', label: 'Dup' },
+    ],
+    'my-custom-model',
+  );
+  assert.deepEqual(Array.from(opts, (o) => o.value), ['', 'opus', 'sonnet', 'my-custom-model', '__custom__']);
+  assert.equal(opts[3].label, 'my-custom-model（自定义）');
+});

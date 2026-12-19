@@ -852,3 +852,88 @@ export function extractAuthUrl(text) {
   }
   return null;
 }
+
+// ---------- Model validation & discovery helpers ----------
+
+const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$/;
+
+/**
+ * Validate a CLI model identifier. Empty/absent returns '' (use CLI default); any non-empty value
+ * starting with '-' or containing whitespace/metacharacters returns null so it can never inject flags.
+ */
+export function validateModelName(value) {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  return MODEL_NAME_RE.test(trimmed) ? trimmed : null;
+}
+
+/** Parse tab-separated `id\tDisplay Name` lines from `agy models`. */
+export function parseAgyModelsOutput(stdout) {
+  const out = [];
+  const seen = new Set();
+  for (const rawLine of stripAnsi(stdout).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^fetching\b/i.test(line)) continue;
+    const parts = line.includes('\t') ? line.split('\t') : line.split(/\s{2,}/);
+    const id = validateModelName(parts[0] || '');
+    if (!id || seen.has(id)) continue;
+    const label = (parts[1] || '').trim() || id;
+    seen.add(id);
+    out.push({ id, label });
+  }
+  return out;
+}
+
+/** Parse visible models from Codex's local models_cache.json. */
+export function parseCodexModelsCache(text) {
+  try {
+    const parsed = JSON.parse(String(text ?? '').replace(/^\uFEFF/, ''));
+    const list = Array.isArray(parsed?.models) ? parsed.models : [];
+    const visible = list.filter((m) => m && m.visibility !== 'hide');
+    const source = visible.length ? visible : list;
+    const out = [];
+    const seen = new Set();
+    for (const m of source) {
+      const id = validateModelName(m?.slug || m?.id || '');
+      if (!id || seen.has(id)) continue;
+      const label = String(m?.display_name || m?.name || id).trim().slice(0, 80) || id;
+      seen.add(id);
+      out.push({ id, label });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Build Claude Code's selectable model list: stable built-in aliases plus any model IDs
+ * configured in the user's own ~/.claude/settings.json (never hardcoding private model names).
+ */
+export function buildClaudeModelList(settingsText = '') {
+  const out = [
+    { id: 'opus', label: 'Opus（深度推理）' },
+    { id: 'sonnet', label: 'Sonnet（均衡常用）' },
+    { id: 'haiku', label: 'Haiku（快速轻量）' },
+  ];
+  const seen = new Set(out.map((m) => m.id.toLowerCase()));
+  if (settingsText) {
+    try {
+      const parsed = JSON.parse(String(settingsText).replace(/^\uFEFF/, ''));
+      const extras = [];
+      if (typeof parsed?.model === 'string') extras.push(parsed.model);
+      if (parsed?.modelSettings && typeof parsed.modelSettings === 'object' && !Array.isArray(parsed.modelSettings)) {
+        extras.push(...Object.keys(parsed.modelSettings));
+      }
+      for (const raw of extras) {
+        const id = validateModelName(raw);
+        if (!id || seen.has(id.toLowerCase())) continue;
+        seen.add(id.toLowerCase());
+        out.unshift({ id, label: `${id}（已配置）` });
+      }
+    } catch {}
+  }
+  return out;
+}

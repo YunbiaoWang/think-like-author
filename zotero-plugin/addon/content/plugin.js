@@ -26,6 +26,47 @@
     ["codex", "Codex"],
   ];
 
+  const DEFAULT_MODELS = {
+    claude: [
+      { id: "opus", label: "Opus（深度推理）" },
+      { id: "sonnet", label: "Sonnet（均衡常用）" },
+      { id: "haiku", label: "Haiku（快速轻量）" },
+    ],
+    agy: [],
+    codex: [],
+  };
+
+  const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$/;
+  const CUSTOM_MODEL_VALUE = "__custom__";
+
+  function sanitizeModelInput(value) {
+    const trimmed = String(value ?? "").trim();
+    if (!trimmed) return "";
+    return MODEL_NAME_RE.test(trimmed) ? trimmed : null;
+  }
+
+  function mergeModelOptions(fetched, current) {
+    const out = [{ value: "", label: "默认（跟随 CLI）" }];
+    const seen = new Set([""]);
+    for (const m of fetched || []) {
+      const id = sanitizeModelInput(m?.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ value: id, label: String(m?.label || id).trim() || id });
+    }
+    const cur = sanitizeModelInput(current);
+    if (cur && !seen.has(cur)) {
+      seen.add(cur);
+      out.push({ value: cur, label: `${cur}（自定义）` });
+    }
+    out.push({ value: CUSTOM_MODEL_VALUE, label: "自定义模型..." });
+    return out;
+  }
+
+  function backendDisplayName(id) {
+    return BACKENDS.find(([b]) => b === id)?.[1] || id;
+  }
+
   const MODE_LABELS = {
     mode1: "开始分步复盘（Mode 1）",
     mode1_full: "一次讲完这篇论文（Mode 1 全文）",
@@ -1339,6 +1380,36 @@
 .tla-auth-notice { color: var(--accent-green, #2e9e56); overflow-wrap: anywhere; }
 .tla-auth-err { color: var(--accent-red, #db2c3a); overflow-wrap: anywhere; }
 .tla-auth-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tla-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.9em;
+}
+.tla-model-label {
+  flex: 0 0 auto;
+  color: var(--tla-muted);
+  white-space: nowrap;
+}
+.tla-model-row .tla-select-wrap { flex: 1 1 120px; display: flex; min-width: 0; }
+.tla-model-select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.tla-model-custom {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tla-model-custom .tla-input { flex: 1 1 100px; min-width: 0; font-size: 0.9em; }
+.tla-other-hist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--tla-accent) 45%, transparent);
+  background: color-mix(in srgb, var(--tla-accent) 8%, transparent);
+  font-size: 0.9em;
+}
+.tla-other-hist-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .tla-empty {
   padding: 10px;
   border-radius: 6px;
@@ -1512,6 +1583,7 @@
       this.status = "";
       this.startedAt = 0;
       this.loaded = false;
+      this.otherBackends = [];
       this.abortCtrl = null;
       this.rec = {
         open: false,
@@ -1562,6 +1634,13 @@
     conversations: new Map(), // `${paperKey}::${backend}` -> Conversation
     shuttingDown: false,
     chatExpanded: false, // tall reading mode, shared by every pane until Zotero restarts
+    modelsByBackend: {
+      claude: [...DEFAULT_MODELS.claude],
+      agy: [...DEFAULT_MODELS.agy],
+      codex: [...DEFAULT_MODELS.codex],
+    },
+    modelsLoaded: new Set(),
+    modelsLoading: new Set(),
     auth: {
       open: false,
       backend: "",
@@ -1593,6 +1672,52 @@
 
     set backend(val) {
       setPref("backend", val);
+    },
+
+    getModel(backend = this.backend) {
+      return sanitizeModelInput(getPref(`model.${backend}`, "")) || "";
+    },
+
+    setModel(backend, model) {
+      const clean = sanitizeModelInput(model);
+      if (clean === null) return false;
+      if (clean) setPref(`model.${backend}`, clean);
+      else clearPref(`model.${backend}`);
+      this.syncModelSelectors();
+      return true;
+    },
+
+    syncModelSelectors() {
+      for (const view of this.views.values()) view.renderModels();
+    },
+
+    async loadModels(backend = this.backend, { force = false } = {}) {
+      if (!BACKENDS.some(([id]) => id === backend)) return;
+      if (!force && (this.modelsLoaded.has(backend) || this.modelsLoading.has(backend))) return;
+      if (this.bridge.kind !== "ok") {
+        if (!force) return;
+        try {
+          await this.ensureBridgeRunning();
+        } catch {
+          return;
+        }
+      }
+      this.modelsLoading.add(backend);
+      this.syncModelSelectors();
+      try {
+        const res = await this.api(`/models?backend=${encodeURIComponent(backend)}${force ? "&refresh=1" : ""}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data?.models)) {
+          this.modelsByBackend[backend] = data.models;
+          this.modelsLoaded.add(backend);
+        }
+      } catch (e) {
+        debug(`loadModels(${backend}) failed: ${e?.message || e}`);
+      } finally {
+        this.modelsLoading.delete(backend);
+        this.syncModelSelectors();
+      }
     },
 
     /** The height the user chose for the chat area. */
@@ -2453,7 +2578,7 @@
     /**
      * Saved transcript of a conversation: asked from the bridge when it is running, otherwise
      * read straight from the bridge's sessions.json so history shows before the bridge starts.
-     * Returns null when neither source is available.
+     * Returns { messages, otherBackends } or null when neither source is available.
      */
     async _fetchSavedMessages(conv) {
       const clean = (list) => (Array.isArray(list) ? list.map((m) => ({ role: m.role, content: String(m.content ?? "") })) : []);
@@ -2461,13 +2586,73 @@
         const q = `itemKey=${encodeURIComponent(conv.paperKey)}&backend=${encodeURIComponent(conv.backend)}`;
         const res = await this.api(`/session?${q}`);
         if (!res.ok) return null;
-        return clean((await res.json()).messages);
+        const data = await res.json();
+        return {
+          messages: clean(data.messages),
+          otherBackends: Array.isArray(data.otherBackends) ? data.otherBackends : [],
+        };
       }
       const file = await this.savedSessionsFile();
       if (!file) return null;
-      if (!(await IOUtils.exists(file))) return [];
+      if (!(await IOUtils.exists(file))) return { messages: [], otherBackends: [] };
       const store = JSON.parse(await IOUtils.readUTF8(file));
-      return clean(store?.[`${conv.paperKey}::${conv.backend}`]?.messages);
+      const otherBackends = [];
+      for (const [b] of BACKENDS) {
+        if (b === conv.backend) continue;
+        const other = store?.[`${conv.paperKey}::${b}`];
+        if (Array.isArray(other?.messages) && other.messages.length > 0) {
+          otherBackends.push({ backend: b, messageCount: other.messages.length, updatedAt: Number(other.updatedAt) || 0 });
+        }
+      }
+      otherBackends.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      return {
+        messages: clean(store?.[`${conv.paperKey}::${conv.backend}`]?.messages),
+        otherBackends,
+      };
+    },
+
+    /** Merge persisted and in-memory conversations of this paper under other backends. */
+    findOtherBackends(conv) {
+      if (!conv) return [];
+      const map = new Map();
+      for (const o of conv.otherBackends || []) {
+        if (o && o.backend !== conv.backend && o.messageCount > 0) map.set(o.backend, { ...o });
+      }
+      for (const [b] of BACKENDS) {
+        if (b === conv.backend) continue;
+        const live = this.conversations.get(`${conv.paperKey}::${b}`);
+        if (!live) continue;
+        const count = live.messages.filter(isSavableMessage).length;
+        if (count > 0) {
+          map.set(b, { backend: b, messageCount: count, updatedAt: Date.now() });
+        } else if (live.loaded) {
+          map.delete(b);
+        }
+      }
+      return [...map.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    },
+
+    /** Copy a paper's saved transcript from another backend into `conv` so the user can continue here. */
+    async importConversationFromBackend(conv, fromBackend) {
+      if (!conv || !fromBackend || fromBackend === conv.backend || conv.running) return false;
+      await this.ensureBridgeRunning();
+      const res = await this.api("/session/copy", {
+        method: "POST",
+        body: { itemKey: conv.paperKey, fromBackend, toBackend: conv.backend },
+      });
+      if (res.status === 404) {
+        throw new Error("当前桥接版本不支持跨后端接续对话，请重启 Zotero 后重试。");
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `导入对话失败 (${res.status})`);
+      conv.messages = (Array.isArray(data.messages) ? data.messages : []).map((m) => ({
+        role: m.role,
+        content: String(m.content ?? ""),
+      }));
+      conv.loaded = true;
+      conv.pendingReset = false;
+      conv.emit("messages");
+      return true;
     },
 
     /** Load the saved transcript into a conversation once per plugin session. */
@@ -2478,7 +2663,8 @@
         const saved = await this._fetchSavedMessages(conv);
         if (saved && !conv.loaded) {
           // Saved turns come first; anything already on screen is newer
-          conv.messages = [...saved, ...conv.messages];
+          conv.messages = [...saved.messages, ...conv.messages];
+          conv.otherBackends = saved.otherBackends || [];
           conv.loaded = true;
           conv.emit("messages");
         }
@@ -2666,8 +2852,10 @@
         const detail = a.info?.detail || "";
         const cleared = Number(donePayload.clearedSessions) || 0;
         a.notice = `已重新登录${detail ? `：${detail}` : ""}${cleared > 0 ? `（已重置 ${cleared} 篇旧会话，聊天记录已保留）` : ""}`;
+        this.modelsLoaded.delete(backend);
         this.syncAuthPanels();
         this.refreshBridge(true);
+        this.loadModels(backend, { force: true });
       }
     },
 
@@ -2749,6 +2937,7 @@
           body: {
             itemKey: conv.paperKey,
             backend: conv.backend,
+            model: this.getModel(conv.backend),
             title: paper.title,
             authors: paper.authors,
             year: paper.year,
@@ -2887,6 +3076,7 @@
             pdfPath: paper.pdfPath,
             abstract: paper.abstract,
             backend: conv.backend,
+            model: this.getModel(conv.backend),
             mode,
             message,
             reset,
@@ -3180,6 +3370,26 @@
       controls.append(startBridgeBtn, selectWrap, authBtn, expandBtn, resetBtn);
       topbar.append(statusWrap, controls);
 
+      // Model selector row (per-backend remembered, with live CLI discovery & custom ID input)
+      const modelRow = el(doc, "div", "tla-model-row");
+      const modelLabel = el(doc, "span", "tla-model-label", "模型");
+      const modelSelect = el(doc, "select", "tla-select tla-model-select");
+      modelSelect.title = "为当前后端选择模型（各后端分别记住）";
+      const modelSelectWrap = el(doc, "span", "tla-select-wrap");
+      modelSelectWrap.appendChild(modelSelect);
+      const modelRefreshBtn = el(doc, "button", "tla-btn tla-btn-sm", "刷新模型");
+      modelRefreshBtn.title = "重新从本地 CLI 读取可用模型列表";
+      modelRow.append(modelLabel, modelSelectWrap, modelRefreshBtn);
+
+      const modelCustomRow = el(doc, "div", "tla-model-custom");
+      modelCustomRow.hidden = true;
+      const modelCustomInput = el(doc, "input", "tla-input");
+      modelCustomInput.type = "text";
+      modelCustomInput.placeholder = "输入模型 ID（如 opus / sonnet / gpt-5.4）";
+      const modelCustomApply = el(doc, "button", "tla-btn tla-btn-sm tla-btn-primary", "应用");
+      const modelCustomCancel = el(doc, "button", "tla-btn tla-btn-sm", "取消");
+      modelCustomRow.append(modelCustomInput, modelCustomApply, modelCustomCancel);
+
       // Account status & one-click relogin panel
       const authPanel = el(doc, "div", "tla-auth");
       authPanel.hidden = true;
@@ -3331,7 +3541,7 @@
       const toast = el(doc, "div", "tla-toast");
       composer.append(textarea, footer, toast);
 
-      root.append(topbar, authPanel, paperBox, starters, chatBox, resizer, pickBar, recPanel, drawer, chipsRow, composer);
+      root.append(topbar, modelRow, modelCustomRow, authPanel, paperBox, starters, chatBox, resizer, pickBar, recPanel, drawer, chipsRow, composer);
 
       const runButtons = [btnMode1, btnMode1Full, btnMode2, chipContinue, chipPlain, chipCracks, sendBtn];
 
@@ -3454,6 +3664,25 @@
           this.renderStatus();
           this.renderRecommendStatus();
           this.renderAuthStatus();
+          modelSelect.disabled = running;
+        },
+
+        renderModels() {
+          if (this.destroyed) return;
+          const backend = self.backend;
+          const current = self.getModel(backend);
+          const loading = self.modelsLoading.has(backend);
+          const options = mergeModelOptions(self.modelsByBackend[backend], current);
+
+          modelSelect.replaceChildren();
+          for (const optInfo of options) {
+            const opt = el(doc, "option", null, optInfo.label);
+            opt.value = optInfo.value;
+            modelSelect.appendChild(opt);
+          }
+          modelSelect.value = current || "";
+          modelRefreshBtn.disabled = loading;
+          modelRefreshBtn.textContent = loading ? "读取中..." : "刷新模型";
         },
 
         // --- Backend account status & in-Zotero relogin
@@ -4009,6 +4238,37 @@
                   : "选中一篇文献或它的 PDF 后即可开始。"
               )
             );
+            const others = this.paper && conv ? self.findOtherBackends(conv) : [];
+            for (const other of others) {
+              const name = backendDisplayName(other.backend);
+              const box = el(doc, "div", "tla-other-hist");
+              box.appendChild(
+                el(doc, "div", null, `这篇论文在 ${name} 下已有 ${other.messageCount} 条历史对话，切换后端不会丢失记录。`)
+              );
+              const actions = el(doc, "div", "tla-other-hist-actions");
+              const switchBtn = el(doc, "button", "tla-btn tla-btn-sm", `切换到 ${name} 查看`);
+              switchBtn.addEventListener("click", () => {
+                self.backend = other.backend;
+                for (const v of self.views.values()) v.onBackendChange();
+              });
+              const importBtn = el(doc, "button", "tla-btn tla-btn-sm tla-btn-primary", `带入 ${backendDisplayName(conv.backend)} 继续聊`);
+              importBtn.addEventListener("click", async () => {
+                importBtn.disabled = true;
+                try {
+                  await self.importConversationFromBackend(conv, other.backend);
+                  if (!this.destroyed) {
+                    this.showToast(`已将 ${name} 的 ${other.messageCount} 条对话带入 ${backendDisplayName(conv.backend)}，可直接继续追问`);
+                  }
+                } catch (err) {
+                  if (!this.destroyed) this.showToast(err?.message || String(err), true);
+                } finally {
+                  importBtn.disabled = false;
+                }
+              });
+              actions.append(switchBtn, importBtn);
+              box.appendChild(actions);
+              frag.appendChild(box);
+            }
           } else {
             let replyNo = 0;
             for (const m of conv.messages) {
@@ -4140,6 +4400,7 @@
         onBridgeChange() {
           if (this.destroyed) return;
           this.renderStatus();
+          if (self.bridge.kind === "ok") self.loadModels(self.backend);
           if (this.conv && !this.conv.loaded) self.loadSession(this.conv);
         },
 
@@ -4215,12 +4476,14 @@
           this.applyChatHeight();
           this.renderMessages();
           this.renderRecommend();
+          this.renderModels();
           this.renderAuth();
           this.renderControls();
           this.showToast(this.conv?.lastError && !this.conv.running ? this.conv.lastError : "", true);
 
           await self.refreshBridge();
           if (token !== this.bindToken || this.destroyed) return;
+          if (self.bridge.kind === "ok") self.loadModels(self.backend);
           if (this.conv) self.loadSession(this.conv);
         },
 
@@ -4304,10 +4567,19 @@
         }
       });
       textarea.addEventListener("keypress", (e) => e.stopPropagation());
-      for (const field of [draftText, headingInput]) {
+      for (const field of [draftText, headingInput, modelCustomInput]) {
         field.addEventListener("keydown", (e) => e.stopPropagation());
         field.addEventListener("keypress", (e) => e.stopPropagation());
       }
+      modelCustomInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          modelCustomApply.click();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          modelCustomCancel.click();
+        }
+      });
 
       chatBox.addEventListener("click", (e) => {
         const link = e.target.closest?.(".tla-link");
@@ -4447,6 +4719,38 @@
       drawerCancelBtn.addEventListener("click", () => view.closeDrawer());
       drawerConfirmBtn.addEventListener("click", () => view.confirmDrawer());
 
+      modelSelect.addEventListener("change", () => {
+        const val = modelSelect.value;
+        if (val === CUSTOM_MODEL_VALUE) {
+          modelCustomInput.value = self.getModel(self.backend);
+          modelCustomRow.hidden = false;
+          try {
+            modelCustomInput.focus();
+            modelCustomInput.select();
+          } catch {}
+          return;
+        }
+        modelCustomRow.hidden = true;
+        self.setModel(self.backend, val);
+      });
+      modelCustomApply.addEventListener("click", () => {
+        const clean = sanitizeModelInput(modelCustomInput.value);
+        if (clean === null) {
+          view.showToast("模型名称只能包含字母、数字及 . _ - : / @，且不能以 - 开头", true);
+          return;
+        }
+        modelCustomRow.hidden = true;
+        self.setModel(self.backend, clean);
+        view.showToast(clean ? `已切换模型：${clean}` : "已恢复默认模型（跟随 CLI）");
+      });
+      modelCustomCancel.addEventListener("click", () => {
+        modelCustomRow.hidden = true;
+        view.renderModels();
+      });
+      modelRefreshBtn.addEventListener("click", () => {
+        self.loadModels(self.backend, { force: true });
+      });
+
       authBtn.addEventListener("click", () => {
         if (self.auth.open) {
           self.auth.open = false;
@@ -4491,6 +4795,9 @@
       view.onBackendChange = function () {
         if (this.destroyed) return;
         backendSelect.value = self.backend;
+        modelCustomRow.hidden = true;
+        this.renderModels();
+        self.loadModels(self.backend);
         if (!this.paper) return;
         this.attach(self.getConversation(this.paper.paperKey, self.backend));
         this.renderMessages();
@@ -4544,6 +4851,7 @@
       view.renderPaper();
       view.renderMessages();
       view.renderRecommend();
+      view.renderModels();
       view.renderAuth();
       view.renderControls();
       return view;
@@ -4560,6 +4868,8 @@
     _recommendedCardsLabel: recommendedCardsLabel,
     _isSavableMessage: isSavableMessage,
     _isAuthErrorText: isAuthErrorText,
+    _sanitizeModelInput: sanitizeModelInput,
+    _mergeModelOptions: mergeModelOptions,
     _sortNoteTargets: sortNoteTargets,
     _renderMarkdownToNode: renderMarkdownToNode,
     _parseBlocks: parseBlocks,

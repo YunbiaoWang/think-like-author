@@ -79,6 +79,11 @@ function fakeCli(kind) {
       if (authFile) fs.writeFileSync(authFile, JSON.stringify(obj));
     };
 
+    if (kind === 'agy' && args[0] === 'models') {
+      process.stdout.write('Fetching available models...\ngemini-fake-pro\tGemini Fake Pro\nclaude-fake-opus\tClaude Fake Opus\n');
+      return;
+    }
+
     const isStatus = (kind === 'claude' && args[0] === 'auth' && args[1] === 'status') || (kind === 'codex' && args[0] === 'login' && args[1] === 'status');
     if (isStatus) {
       const cur = readAuth();
@@ -1172,4 +1177,118 @@ test('/auth/relogin blocks idle /shutdown with 409 while waiting for browser log
   });
   assert.equal(ok.status, 200);
   assert.equal(await exitOf(bridge), 0);
+});
+
+// ---------- /models, --model passthrough, and /session/copy ----------
+
+test('/models discovers claude settings, agy CLI models and codex cache, and --model passes safely to all backends', async () => {
+  const claudeCfg = path.join(root, 'models-flow', 'claude-cfg');
+  const codexHome = path.join(root, 'models-flow', 'codex-home');
+  write(path.join(claudeCfg, 'settings.json'), JSON.stringify({ model: 'claude-lab-9' }));
+  write(
+    path.join(codexHome, 'models_cache.json'),
+    JSON.stringify({
+      models: [
+        { slug: 'gpt-test-1', display_name: 'GPT Test 1', visibility: 'list' },
+        { slug: 'hidden-model', display_name: 'Hidden', visibility: 'hide' },
+      ],
+    }),
+  );
+
+  const bridge = await startBridge('models-flow', 17480, installFakeClis(path.join(root, 'models-flow', 'bin')), {
+    CLAUDE_CONFIG_DIR: claudeCfg,
+    CODEX_HOME: codexHome,
+  });
+  const host = `127.0.0.1:${bridge.port}`;
+  const headers = { Host: host, 'X-TLA-Token': TOKEN };
+
+  // Auth enforcement on /models
+  assert.equal((await rawRequest(bridge, { pathname: '/models?backend=claude', headers: { Host: host } })).status, 401);
+
+  const mClaude = JSON.parse((await rawRequest(bridge, { pathname: '/models?backend=claude', headers })).text);
+  assert.deepEqual(mClaude.models.map((m) => m.id), ['claude-lab-9', 'opus', 'sonnet', 'haiku']);
+
+  const mAgy = JSON.parse((await rawRequest(bridge, { pathname: '/models?backend=agy', headers })).text);
+  assert.deepEqual(mAgy.models, [
+    { id: 'gemini-fake-pro', label: 'Gemini Fake Pro' },
+    { id: 'claude-fake-opus', label: 'Claude Fake Opus' },
+  ]);
+
+  const mCodex = JSON.parse((await rawRequest(bridge, { pathname: '/models?backend=codex', headers })).text);
+  assert.deepEqual(mCodex.models, [{ id: 'gpt-test-1', label: 'GPT Test 1' }]);
+
+  // Flag injection via model name is refused with 400 on /chat and /recommend-notes
+  const badChat = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/chat',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ itemKey: 'M1', backend: 'claude', model: '--dangerously-skip-permissions', message: 'hi' }),
+  });
+  assert.equal(badChat.status, 400);
+
+  // Valid model passes --model to claude, agy, and codex (both fresh and resumed turns)
+  for (const [backend, model] of [
+    ['claude', 'opus'],
+    ['agy', 'gemini-fake-pro'],
+    ['codex', 'gpt-test-1'],
+  ]) {
+    const turn1 = JSON.parse(doneOf(await chat(bridge, { itemKey: 'M-OK', backend, model, message: 'turn 1', reset: true })).fullText);
+    const idx = turn1.args.indexOf('--model');
+    assert.ok(idx !== -1 && turn1.args[idx + 1] === model, `${backend} fresh args: ${JSON.stringify(turn1.args)}`);
+
+    const turn2 = JSON.parse(doneOf(await chat(bridge, { itemKey: 'M-OK', backend, model, message: 'turn 2' })).fullText);
+    const idx2 = turn2.args.indexOf('--model');
+    assert.ok(idx2 !== -1 && turn2.args[idx2 + 1] === model, `${backend} resume args: ${JSON.stringify(turn2.args)}`);
+  }
+
+  // /recommend-notes also passes --model
+  const rec = await recommendNotes(bridge, {
+    itemKey: 'M-REC',
+    backend: 'claude',
+    model: 'haiku',
+    messages: [{ role: 'assistant', content: '[[scenario:recommend-json]] summary' }],
+  });
+  assert.equal(rec.status, 200);
+  assert.match(rec.events.find((e) => e.event === 'done').data.items[0].markdown, /--model haiku/);
+
+  bridge.child.kill();
+});
+
+test('/session reports otherBackends and /session/copy transfers history with sessionId=null for clean continuation', async () => {
+  const bridge = await startBridge('copy-flow', 17481, installFakeClis(path.join(root, 'copy-flow', 'bin')));
+  const headers = { Host: `127.0.0.1:${bridge.port}`, 'X-TLA-Token': TOKEN };
+
+  assert.ok(doneOf(await chat(bridge, { itemKey: 'P-COPY', backend: 'agy', message: '用 agy 聊第一步', reset: true })));
+
+  // Asking for claude session sees empty messages + agy listed in otherBackends
+  const sClaude = JSON.parse((await rawRequest(bridge, { pathname: '/session?itemKey=P-COPY&backend=claude', headers })).text);
+  assert.equal(sClaude.messages.length, 0);
+  assert.equal(sClaude.otherBackends.length, 1);
+  assert.equal(sClaude.otherBackends[0].backend, 'agy');
+  assert.equal(sClaude.otherBackends[0].messageCount, 2);
+
+  // Copy agy transcript into claude
+  const cp = await rawRequest(bridge, {
+    method: 'POST',
+    pathname: '/session/copy',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ itemKey: 'P-COPY', fromBackend: 'agy', toBackend: 'claude' }),
+  });
+  assert.equal(cp.status, 200);
+  assert.equal(JSON.parse(cp.text).messages.length, 2);
+
+  // Source agy session stays intact; target claude has messages with sessionId=null
+  const afterClaude = JSON.parse((await rawRequest(bridge, { pathname: '/session?itemKey=P-COPY&backend=claude', headers })).text);
+  assert.equal(afterClaude.sessionId, null);
+  assert.equal(afterClaude.messages.length, 2);
+  const afterAgy = JSON.parse((await rawRequest(bridge, { pathname: '/session?itemKey=P-COPY&backend=agy', headers })).text);
+  assert.equal(afterAgy.sessionId, 'agy-session-1');
+  assert.equal(afterAgy.messages.length, 2);
+
+  // Follow-up on claude automatically includes the copied transcript as conversation recap!
+  const follow = JSON.parse(doneOf(await chat(bridge, { itemKey: 'P-COPY', backend: 'claude', message: '继续第二步' })).fullText);
+  assert.match(follow.prompt, /用 agy 聊第一步/);
+  assert.match(follow.prompt, /继续第二步/);
+
+  bridge.child.kill();
 });
